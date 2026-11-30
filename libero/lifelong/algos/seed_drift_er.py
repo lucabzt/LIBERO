@@ -461,15 +461,26 @@ class SeedDriftER(ER):
             parts.append(temb)
         return torch.cat(parts, 1)
 
-    def _shared_gen_data(self, e):
-        """Offsets and shared-generator conditions of an entry's non-seed samples."""
+    def _shared_gen_data(self, e, seed_lat=None):
+        """
+        Offsets and shared-generator conditions of an entry's non-seed samples; seed_lat (per seed) replaces the
+        stored seed latents in the condition (lifelong.gen_input=current).
+        """
         R, P = self._image_dim(), self._prop_dim()
         ns = self._nonseed(e)
         img = e["cond"][:, :R]
         zs = img[e["seeds"]][e["assign"]]
+        zc = zs if seed_lat is None else seed_lat[e["assign"]]
         act = e["actions"].reshape(len(e["actions"]), -1)
-        C = self._gen_inputs(zs, e["cond"][:, R:R + P], act, e["dt"], e["cond"][:, R + P:])
+        C = self._gen_inputs(zc, e["cond"][:, R:R + P], act, e["dt"], e["cond"][:, R + P:])
         return (img - zs)[ns], C[ns]
+
+    def _gen_input_current(self):
+        return self.cfg.lifelong.get("gen_input", "old") == "current"
+
+    def _current_seed_latents(self, j):
+        """Image latents of task j's raw seeds through the current encoder (eval mode, as the stored latents)."""
+        return self._encode(Subset(self.datasets[j], self.store[j]["seeds"].cpu().tolist()))[0][:, : self._image_dim()]
 
     def _fit_shared_generator(self, task_id):
         """Stage task_id of the continual shared generator (one network, per-task PCA bases, self-replay)."""
@@ -487,7 +498,10 @@ class SeedDriftER(ER):
             print(f"[info] SeedDriftER: shared generator after task {task_id} loaded from {path}")
         else:
             t0 = time.time()
-            old_C = torch.cat([self._shared_gen_data(e)[1] for e in self.store[:task_id]]) if task_id > 0 else None
+            # gen_input=current: self-replay conditions of earlier tasks with their seeds through the encoder of now
+            old_C = torch.cat([self._shared_gen_data(e, self._current_seed_latents(j) if self._gen_input_current()
+                                                     else None)[1]
+                               for j, e in enumerate(self.store[:task_id])]) if task_id > 0 else None
             for q in self.shared_gen.parameters():  # frozen after the previous stage
                 q.requires_grad_(True)
             loss = self.shared_gen.fit_task(d, C, old_C, lc.gen_train_steps, lc.get("gen_new_task_share", 0.5),
@@ -788,9 +802,9 @@ class SeedDriftER(ER):
             mem = idx[torch.randperm(len(idx), generator=g, device=idx.device)[:n]]
             sample = self.lat_sample[mem]
             seed_sample = e["seeds"][e["assign"][sample]]
-            d_gen = self._generate(mem, generator=g)[0]
             z_x = self._encode(Subset(self.datasets[j], sample.cpu().tolist()))[0][:, :R]
             z_s = self._encode(Subset(self.datasets[j], seed_sample.cpu().tolist()))[0][:, :R]
+            d_gen = self._generate(mem, generator=g, seed_lat=z_s if self._gen_input_current() else None)[0]
             out[j] = {"sample": sample.cpu(), "seed_sample": seed_sample.cpu(), "d_gen": d_gen.cpu(),
                       "d_true": self.lat_off[mem].cpu(), "z_seed_t": z_s.cpu(), "z_true_t": z_x.cpu(),
                       "actions": self.lat_actions[mem].cpu()}
@@ -799,8 +813,11 @@ class SeedDriftER(ER):
         print(f"[info] SeedDriftER: {n} generated replay samples per past task saved to {path}")
 
     @torch.no_grad()
-    def _generate(self, mem, generator=None):
-        """Generated offsets, flat actions and proprio (the latter two None for conditional generators)."""
+    def _generate(self, mem, generator=None, seed_lat=None):
+        """
+        Generated offsets, flat actions and proprio (the latter two None for conditional generators); seed_lat (per
+        member) replaces the stored seed latents in the condition (lifelong.gen_input=current).
+        """
         generator = self.lat_gen if generator is None else generator
         R, P = self._image_dim(), self._prop_dim()
         joint = self.cfg.lifelong.generator == "joint"
@@ -812,7 +829,8 @@ class SeedDriftER(ER):
             m = task == j
             mm = mem[m]
             shared = self.shared_gen is not None
-            C = self._gen_inputs(self.seed_stale[self.lat_seed[mm]], self.lat_low[mm][:, :P],
+            z_seed = self.seed_stale[self.lat_seed[mm]] if seed_lat is None else seed_lat[m]
+            C = self._gen_inputs(z_seed, self.lat_low[mm][:, :P],
                                  self.lat_actions[mm].reshape(len(mm), -1), self.lat_dt[mm],
                                  self.lat_low[mm][:, P:] if shared else None)
             if shared:
@@ -1335,7 +1353,15 @@ class SeedDriftER(ER):
             low = torch.cat([self.lat_low[mem][:, :P], cond[n_cur:, self._image_dim() + P:][valid]], 1)
             lat_act = self.lat_actions[mem]
             if mode == "gen_grad":
-                off, a_gen, p_gen = self._generate(mem)
+                seed_lat = None
+                if self._gen_input_current():
+                    # the step's seeds through the encoder of now in eval mode (center crop, as the stored latents)
+                    enc = policy.dp.obs_encoder
+                    enc.eval()
+                    with torch.no_grad():
+                        seed_lat = enc({k: v[n_cur:] for k, v in nobs.items()})[:, : self._image_dim()][valid]
+                    enc.train()
+                off, a_gen, p_gen = self._generate(mem, seed_lat=seed_lat)
                 if a_gen is not None:  # joint: generated action chunk and proprio
                     lat_act = a_gen.reshape(lat_act.shape)
                     keep = self.cfg.lifelong.get("gen_action_dct_keep", 0)
