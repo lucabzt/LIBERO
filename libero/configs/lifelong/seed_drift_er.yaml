@@ -114,6 +114,10 @@ latent_pred_end_steps: 0
 # AR flow head: a learned code of this size per demo as extra condition (trained with the head during the task and its
 # end-of-task training, stored at the end of the task, 2 B per dim and demo); 0: off. Not with pretrain_n_tasks
 latent_pred_code_dim: 0
+# flow head: generate in one shared orthonormal basis of the offsets that grows by this many directions at the end of
+# every task (the new task's offsets outside the current span; BasisFlowHead), not trained before the first task end;
+# 0: the full latent (needed for the 2048-d default encoder, where the raw output fails)
+latent_pred_basis_new: 0
 # re-encode the seeds and rebuild the replayed latents every refit_every training steps
 refit_every: 200
 # ridge strength toward the identity, relative to the mean eigenvalue of X^T X of the seeds

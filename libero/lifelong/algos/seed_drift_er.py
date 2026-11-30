@@ -276,6 +276,64 @@ class FlowOffsetHead(nn.Module):
         return c
 
 
+class BasisFlowHead(FlowOffsetHead):
+    """
+    FlowOffsetHead that generates in one shared orthonormal basis of the offsets instead of the full latent
+    (lifelong.latent_pred_basis_new): at the end of every task the basis grows by the top directions of the new task's
+    offsets outside its current span; earlier directions never change, so every task keeps its coordinates and all
+    tasks share them. Room for k_max directions, the unused ones masked out. Same interface as FlowOffsetHead: loss and
+    sample take and return offsets in latent space. The 2048-d default latent needs a bottleneck (raw offsets 1.43 of
+    the seed distance, one PCA basis 0.56; experiments/2026-11-27_generator_context_study pca_study.py), and a basis fit
+    on the first task alone loses ~70% of later tasks' offsets.
+    """
+
+    def __init__(self, R, d_cond, width, k_max):
+        super().__init__(k_max, d_cond, width)
+        self.register_buffer("V", torch.zeros(k_max, R))
+        self.register_buffer("k", torch.tensor(0))
+
+    @torch.no_grad()
+    def grow(self, d, n):
+        """Adds the top n directions of the offsets d (N, R) outside the current span."""
+        k = int(self.k)
+        n = min(n, len(self.V) - k)
+        r = d - (d @ self.V[:k].T) @ self.V[:k]
+        _, _, Vh = torch.linalg.svd(r, full_matrices=False)
+        new = Vh[:n] - (Vh[:n] @ self.V[:k].T) @ self.V[:k]
+        self.V[k:k + n] = torch.linalg.qr(new.T)[0].T
+        self.k.fill_(k + n)
+        return ((((d @ self.V.T) @ self.V) - d).norm(dim=1) / d.norm(dim=1)).median().item()
+
+    def _mask(self, device):
+        return (torch.arange(len(self.V), device=device) < self.k).float()
+
+    def loss(self, c, y):
+        if int(self.k) == 0:
+            return torch.zeros((), device=c.device)
+        mask = self._mask(c.device)
+        y = y @ self.V.T
+        with torch.no_grad():
+            s = y[:, : int(self.k)].detach().std()
+            self.scale.copy_(s if self.scale == 0 else 0.99 * self.scale + 0.01 * s)
+        y = y / self.scale.clone()
+        z = torch.randn_like(y) * mask
+        t = torch.rand(len(y), device=y.device)
+        xt = (1 - t[:, None]) * z + t[:, None] * y
+        v = self.net(torch.cat([xt, time_emb(t)], 1), c)
+        return (((v - (y - z)) ** 2) * mask).sum() / (len(y) * int(self.k))
+
+    @torch.no_grad()
+    def sample(self, c, n_steps, generator=None):
+        if int(self.k) == 0:
+            return torch.zeros(len(c), self.V.shape[1], device=c.device)
+        mask = self._mask(c.device)
+        x = torch.randn((len(c), len(self.V)), device=c.device, generator=generator) * mask
+        for step in range(n_steps):
+            t = torch.full((len(c),), step / n_steps, device=c.device)
+            x = x + self.net(torch.cat([x, time_emb(t)], 1), c) * mask / n_steps
+        return (x * self.scale) @ self.V
+
+
 class SeedDriftER(ER):
     """
     Latent replay with seeded drift compensation (no pretraining, the obs encoder keeps training).
@@ -441,6 +499,8 @@ class SeedDriftER(ER):
             self.code_tables.append(self.cur_codes if self.cur_codes is not None else
                                     torch.zeros(int(demo.max()) + 1, self._code_dim(), device=self.cfg.device))
         if self.cfg.lifelong.get("latent_pred_weight", 0.0) > 0:
+            if self.cfg.lifelong.get("latent_pred_basis_new", 0) > 0 and not head_saved:
+                self._grow_basis(task_id, dataset)
             end_steps = self.cfg.lifelong.get("latent_pred_end_steps", 0)
             if end_steps > 0 and not head_saved and task_id >= self.cfg.get("pretrain_n_tasks", 0):
                 self._fit_latent_head([task_id], end_steps, "end-of-task training")
@@ -936,6 +996,21 @@ class SeedDriftER(ER):
                       f"loss {total / 2000:.4f}, {time.time() - t0:.0f} s", flush=True)
                 total = 0.0
 
+    def _grow_basis(self, task_id, dataset):
+        """lifelong.latent_pred_basis_new: the head's basis grows by the new task's single-step offsets (stored latents)."""
+        lat = self.store[task_id]["cond"][:, : self._image_dim()].float()
+        demo, ts = demo_and_time(dataset)
+        demo, ts = demo.to(lat.device), ts.to(lat.device)
+        g = torch.Generator(device=lat.device).manual_seed(self.cfg.seed * 1000 + task_id)
+        a = torch.randint(len(lat), (30000,), device=lat.device, generator=g)
+        x = (a + torch.randint(-self._ar_len(), self._ar_len() + 1, (len(a),), device=lat.device, generator=g)).clamp(0, len(lat) - 1)
+        keep = (demo[x] == demo[a]) & (x != a)
+        a, x = a[keep], x[keep]
+        n = self.cfg.lifelong.latent_pred_basis_new
+        ceiling = self._get_latent_head().grow(lat[x] - lat[a], n)
+        print(f"[info] SeedDriftER flow head: basis + {n} directions of task {task_id} ({int(self.latent_head.k)} in total), "
+              f"its single-step offsets through the basis lose {ceiling:.2f} (median, relative)")
+
     def _seed_partners(self):
         """For every seed (index into all past seeds) the other seeds of its demo."""
         out, base = [], 0
@@ -984,7 +1059,11 @@ class SeedDriftER(ER):
             width = self.cfg.lifelong.latent_pred_width
             if self._flow():
                 d_cond = R + 2 * P + self._path_len() * self.cfg.shape_meta.ac_dim + 1 + self._code_dim()
-                self.latent_head = FlowOffsetHead(R, d_cond, width).to(self.cfg.device)
+                basis_new = self.cfg.lifelong.get("latent_pred_basis_new", 0)
+                if basis_new > 0:
+                    self.latent_head = BasisFlowHead(R, d_cond, width, basis_new * self.n_tasks).to(self.cfg.device)
+                else:
+                    self.latent_head = FlowOffsetHead(R, d_cond, width).to(self.cfg.device)
             else:
                 n_act = self.policy.horizon * self.cfg.shape_meta.ac_dim
                 self.latent_head = LatentHead(R + 2 * P + n_act + 1, R, width).to(self.cfg.device)
