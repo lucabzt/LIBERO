@@ -84,6 +84,31 @@ def temporal_seeds(demo, ts, n_seeds, stagger=False):
     return torch.tensor(seeds), assign
 
 
+def staggered_pair_seeds(demo, ts, n_seeds):
+    """
+    One seed per demo at relative position (k + 0.5) / n_demos of demo k (as temporal_seeds with stagger: across the
+    demos the raw buffer covers every phase of the task evenly), then a second seed at the opposite phase (+ 0.5 mod 1)
+    for demos spread evenly over the dataset until n_seeds is used: every demo is replayed, and most demos hold a long
+    seed pair for the generator's old-task supervision in both directions. Every sample is assigned to the nearest seed
+    of its demo.
+    """
+    n_demo = int(demo.max()) + 1
+    lens = torch.bincount(demo, minlength=n_demo)
+    starts = torch.cumsum(lens, 0) - lens
+    phase = (torch.arange(n_demo) + 0.5) / n_demo
+    first = starts + (phase * (lens - 1)).round().long()
+    n_second = min(max(n_seeds - n_demo, 0), n_demo)
+    chosen = torch.linspace(0, n_demo - 1, n_second).round().long().unique() if n_second > 0 else torch.zeros(0, dtype=torch.long)
+    second = starts[chosen] + (((phase[chosen] + 0.5) % 1) * (lens[chosen] - 1)).round().long()
+    seeds = torch.cat([first, second]).sort().values
+    assign, seed_demo = torch.empty_like(demo), demo[seeds]
+    for k in range(n_demo):
+        frames = torch.nonzero(demo == k).squeeze(1)
+        own = torch.nonzero(seed_demo == k).squeeze(1)
+        assign[frames] = own[(frames[:, None] - seeds[own][None]).abs().argmin(1)]
+    return seeds, assign
+
+
 def trajectory_seeds(demo, ts, n_seeds, spacing):
     """
     n_seeds seeds every `spacing` frames along whole demos (frames 0, spacing, 2 * spacing, ...), demo after demo, the
@@ -476,6 +501,12 @@ class SeedDriftER(ER):
             elif self.cfg.lifelong.seed_selection == "trajectory":
                 seeds, assign = trajectory_seeds(demo, ts, k, self.cfg.lifelong.get("seed_spacing", 32))
                 seeds, assign = seeds.to(X.device), assign.to(X.device)
+            elif self.cfg.lifelong.seed_selection == "staggered_pairs":
+                seeds, assign = staggered_pair_seeds(demo, ts, k)
+                n_pairs = int((torch.bincount(demo[seeds]) > 1).sum())
+                print(f"[info] SeedDriftER: staggered_pairs seeds: {len(seeds)} seeds in {int(demo.max()) + 1} demos, "
+                      f"{n_pairs} demos with a second seed")
+                seeds, assign = seeds.to(X.device), assign.to(X.device)
             else:
                 g = torch.Generator().manual_seed(self.cfg.seed * 1000 + task_id)
                 seeds = kmeans_medoids(X, k, g, n_init=self.cfg.lifelong.kmeans_n_init).to(X.device)
@@ -627,8 +658,8 @@ class SeedDriftER(ER):
         uses_paths = self._flow() and (lc.drift_compensation == "pred_grad" or lc.get("latent_pred_self_replay", False)
                                         or lc.get("latent_pred_seed_pairs", False))
         if uses_paths:
-            assert lc.get("seed_selection", "kmeans") in ("temporal", "trajectory"), \
-                "[error] action paths need temporal or trajectory seeds (same demo)"
+            assert lc.get("seed_selection", "kmeans") in ("temporal", "trajectory", "staggered_pairs"), \
+                "[error] action paths need temporal, trajectory or staggered_pairs seeds (same demo)"
         seed_ds = Indexed(seed_all)
         if self._ar_len() > 0:
             self._setup_ar_tables()
@@ -958,7 +989,6 @@ class SeedDriftER(ER):
         (lifelong.latent_pred_end_steps; the offline study experiments/2026-11-27_generator_context_study found the head
         undertrained: 100k instead of 20k steps nearly halved its error).
         """
-        assert self._ar_len() > 0, "[error] head-only training is implemented for the AR generator"
         self._setup_ar_tables()
         R, dev, L = self._image_dim(), self.cfg.device, self.cfg.lifelong.latent_pred_max_dt
         lat = torch.cat([e["cond"][:, :R] for e in self.store]).float()
@@ -1003,7 +1033,8 @@ class SeedDriftER(ER):
         demo, ts = demo.to(lat.device), ts.to(lat.device)
         g = torch.Generator(device=lat.device).manual_seed(self.cfg.seed * 1000 + task_id)
         a = torch.randint(len(lat), (30000,), device=lat.device, generator=g)
-        x = (a + torch.randint(-self._ar_len(), self._ar_len() + 1, (len(a),), device=lat.device, generator=g)).clamp(0, len(lat) - 1)
+        span = self._ar_len() if self._ar_len() > 0 else self._path_len()  # direct head: offsets over its whole range
+        x = (a + torch.randint(-span, span + 1, (len(a),), device=lat.device, generator=g)).clamp(0, len(lat) - 1)
         keep = (demo[x] == demo[a]) & (x != a)
         a, x = a[keep], x[keep]
         n = self.cfg.lifelong.latent_pred_basis_new
@@ -1034,6 +1065,7 @@ class SeedDriftER(ER):
         """
         L, n_steps = self._ar_len(), self.cfg.lifelong.get("latent_pred_sample_steps", 10)
         z, cur = z.clone(), a.clone()
+        anchor = z.clone()  # the chain's start latent (lifelong.latent_pred_anchor)
         while True:
             rem = b - cur
             i = torch.nonzero(rem.abs() > L if to_last_step else rem != 0).squeeze(1)
@@ -1041,17 +1073,23 @@ class SeedDriftER(ER):
                 return z, cur
             nxt = cur[i] + rem[i].clamp(-L, L)
             c = self._flow_cond(z[i], prop[cur[i]], prop[nxt], action_paths(steps, cur[i], nxt, L), nxt - cur[i],
-                                None if code is None else code[cur[i]].detach())
+                                None if code is None else code[cur[i]].detach(), anchor=anchor[i])
             z[i] = z[i] + self.latent_head.sample(c, n_steps)
             cur[i] = nxt
 
     def _ar_last_step(self, z, a, b, prop, steps, code=None):
-        """Condition of the last step of the chain a -> b (single steps: from z itself, with its gradient)."""
+        """
+        Condition of the last step of the chain a -> b (single steps: from z itself, with its gradient); with
+        latent_pred_ar_len 0 the direct step a -> b with the whole action path.
+        """
+        if self._ar_len() == 0:
+            return self._flow_cond(z, prop[a], prop[b], action_paths(steps, a, b, self._path_len()), b - a,
+                                   None if code is None else code[a]), z
         z_in, cur = self._ar_chain(z.detach(), a, b, prop, steps, to_last_step=True, code=code)
         z_in = torch.where((cur == a)[:, None], z, z_in)
         L = self._ar_len()
         return self._flow_cond(z_in, prop[cur], prop[b], action_paths(steps, cur, b, L), b - cur,
-                               None if code is None else code[cur]), z_in
+                               None if code is None else code[cur], anchor=z), z_in
 
     def _get_latent_head(self):
         if self.latent_head is None:
@@ -1059,6 +1097,8 @@ class SeedDriftER(ER):
             width = self.cfg.lifelong.latent_pred_width
             if self._flow():
                 d_cond = R + 2 * P + self._path_len() * self.cfg.shape_meta.ac_dim + 1 + self._code_dim()
+                if self._anchor():
+                    d_cond += R
                 basis_new = self.cfg.lifelong.get("latent_pred_basis_new", 0)
                 if basis_new > 0:
                     self.latent_head = BasisFlowHead(R, d_cond, width, basis_new * self.n_tasks).to(self.cfg.device)
@@ -1069,16 +1109,25 @@ class SeedDriftER(ER):
                 self.latent_head = LatentHead(R + 2 * P + n_act + 1, R, width).to(self.cfg.device)
         return self.latent_head
 
-    def _flow_cond(self, z_s, prop_s, prop_x, path, dt, code=None):
+    def _anchor(self):
+        """lifelong.latent_pred_anchor: the chain's start latent (the seed through the current encoder) is an input of every step."""
+        return self._flow() and self.cfg.lifelong.get("latent_pred_anchor", False)
+
+    def _flow_cond(self, z_s, prop_s, prop_x, path, dt, code=None, anchor=None):
         """
         Flow head condition: seed latent, proprio of seed and sample, normalized action path, signed steps / path_len,
-        and with lifelong.latent_pred_code_dim the code of the demo.
+        with lifelong.latent_pred_code_dim the code of the demo, and with lifelong.latent_pred_anchor the chain's start
+        latent (z_s itself for a single step).
         """
         L = self._path_len()
         mask = (torch.arange(L, device=path.device)[None] < dt.abs().clamp(max=L)[:, None])[..., None]
         path = self.policy.dp.normalizer["action"].normalize(path) * mask
         parts = [z_s, prop_s, prop_x, path.flatten(1), dt.float()[:, None] / L]
-        return torch.cat(parts if code is None else parts + [code], 1)
+        if code is not None:
+            parts.append(code)
+        if self._anchor():
+            parts.append(z_s if anchor is None else anchor)
+        return torch.cat(parts, 1)
 
     def _seed_neighbors(self):
         """

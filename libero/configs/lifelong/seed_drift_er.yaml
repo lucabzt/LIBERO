@@ -17,7 +17,9 @@ drift_compensation: seed_offset_map
 # selecting own ones (same-buffer comparisons with k-means seeds); null: off
 seed_from_run: null
 # kmeans (medoids of the image latents) | temporal (evenly spread over the demos, members = time segment) |
-# trajectory (every seed_spacing frames along whole demos, few demos)
+# trajectory (every seed_spacing frames along whole demos, few demos) | staggered_pairs (one seed per demo at a phase
+# that rotates across the demos, then a second seed at the opposite phase for evenly spread demos until the budget is
+# used; members = nearest seed of the demo, both directions)
 seed_selection: kmeans
 # temporal seeds: instead of each segment's middle frame, demo k's seed at relative position (k + 0.5) / n_demos of its
 # segment, so the seeds cover all phases of the task across the demos
@@ -118,6 +120,9 @@ latent_pred_code_dim: 0
 # every task (the new task's offsets outside the current span; BasisFlowHead), not trained before the first task end;
 # 0: the full latent (needed for the 2048-d default encoder, where the raw output fails)
 latent_pred_basis_new: 0
+# flow head: the chain's start latent (the seed through the current encoder) as an input of every step next to the
+# previous step's latent, so the scene stays available along the chain (single steps: the seed latent twice)
+latent_pred_anchor: false
 # re-encode the seeds and rebuild the replayed latents every refit_every training steps
 refit_every: 200
 # ridge strength toward the identity, relative to the mean eigenvalue of X^T X of the seeds
