@@ -3,6 +3,7 @@ import ctypes
 import gym
 import numpy as np
 import numpy as np
+import os
 import warnings
 import time
 
@@ -434,6 +435,13 @@ class SubprocEnvWorker(EnvWorker):
         Tuple[np.ndarray, dict],
         np.ndarray,
     ]:  # noqa:E125
+        # A worker that stays alive but never answers (hung while rendering) blocked two final evaluations for hours on
+        # 2026-12-02. After LIBERO_SIM_TIMEOUT seconds (default 300) it is terminated and an EOFError raised, which
+        # lifelong/metric.py treats like a dead worker: the task is evaluated again with fresh workers.
+        timeout = float(os.environ.get("LIBERO_SIM_TIMEOUT", 300))
+        if not self.parent_remote.poll(timeout):
+            self.process.terminate()
+            raise EOFError(f"simulator worker gave no answer within {timeout:.0f} s, terminated")
         result = self.parent_remote.recv()
         if isinstance(result, tuple):
             if len(result) == 2:
