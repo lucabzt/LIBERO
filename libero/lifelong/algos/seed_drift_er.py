@@ -1016,7 +1016,7 @@ class SeedDriftER(ER):
             loss = head.loss(c, lat[i + dt] - z_in)
             if self.sr_cond is not None:
                 k = torch.randint(len(self.sr_cond), (256,), device=dev, generator=g)
-                loss = 0.5 * (loss + head.loss(self.sr_cond[k], self.sr_y[k]))
+                loss = 0.5 * (loss + head.loss(self.sr_cond[k].float(), self.sr_y[k]))
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -1180,15 +1180,21 @@ class SeedDriftER(ER):
         cur = torch.cat([self.policy.encode_latents(d)[0].float() for d in self.seed_batches])
         self.policy.train(was_training)
         code = None if self.old_code is None else self.old_code[self.old_base[self.lat_task] + self.lat_sample]
-        c = self._flow_cond(cur[self.lat_seed, :R], cur[self.lat_seed, R:R + P], self.lat_low[:, :P], self.lat_path,
-                            self.lat_dsteps, code)
+        keep = torch.arange(len(self.lat_dsteps), device=self.lat_dsteps.device)
         if self._ar_len() > 0:  # single steps only: members at most ar_len frames from their seed
-            c = c[self.lat_dsteps.abs() <= self._ar_len()]
+            keep = keep[self.lat_dsteps.abs() <= self._ar_len()]
         n_steps = self.cfg.lifelong.get("latent_pred_sample_steps", 10)
-        self.sr_y = torch.cat([self._get_latent_head().sample(c[i: i + 4096], n_steps, self.lat_gen)
-                               for i in range(0, len(c), 4096)])
-        self.sr_cond = c
-        print(f"[info] SeedDriftER flow head: {len(c)} self-replay targets sampled")
+        conds, ys = [], []
+        # in chunks, and the conditions kept in fp16: one condition tensor of all members (2048-d latent twice with the
+        # anchor) ran out of GPU memory at the start of task 9 next to another run's evaluation (sg10s_ar16anchor)
+        for i in range(0, len(keep), 4096):
+            k = keep[i: i + 4096]
+            c = self._flow_cond(cur[self.lat_seed[k], :R], cur[self.lat_seed[k], R:R + P], self.lat_low[k, :P],
+                                self.lat_path[k], self.lat_dsteps[k], None if code is None else code[k])
+            ys.append(self._get_latent_head().sample(c, n_steps, self.lat_gen))
+            conds.append(c.half())
+        self.sr_cond, self.sr_y = torch.cat(conds), torch.cat(ys)
+        print(f"[info] SeedDriftER flow head: {len(self.sr_cond)} self-replay targets sampled")
 
     def _old_flow_loss(self, data, cond, n_cur, sidx, nb_obs, nb_index=None):
         """Flow loss on old tasks: neighbouring seed pairs encoded now (seed_pairs) and self-replay targets."""
@@ -1220,7 +1226,7 @@ class SeedDriftER(ER):
                 terms.append(self.latent_head.loss(c, zn[:, :R] - zs[:, :R].detach()))
         if self.sr_cond is not None:
             i = torch.randint(len(self.sr_cond), (len(sidx),), device=self.sr_cond.device, generator=self.lat_gen)
-            terms.append(self.latent_head.loss(self.sr_cond[i], self.sr_y[i]))
+            terms.append(self.latent_head.loss(self.sr_cond[i].float(), self.sr_y[i]))
         return sum(terms) if terms else torch.zeros((), device=cond.device)
 
     def _save_or_load_latent_head(self, task_id):
