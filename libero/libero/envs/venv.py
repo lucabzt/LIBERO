@@ -377,9 +377,22 @@ class SubprocEnvWorker(EnvWorker):
         self.child_remote.close()
         super().__init__(env_fn)
 
+    def _answer(self) -> Any:
+        """
+        The worker's answer. A worker that stays alive but never answers (stuck while rendering) blocked final
+        evaluations for hours on 2026-12-02, in reset, step and set_init_state. After LIBERO_SIM_TIMEOUT seconds (default
+        300) it is terminated and an EOFError raised, which lifelong/metric.py treats like a dead worker: the task is
+        evaluated again with fresh workers.
+        """
+        timeout = float(os.environ.get("LIBERO_SIM_TIMEOUT", 300))
+        if not self.parent_remote.poll(timeout):
+            self.process.terminate()
+            raise EOFError(f"simulator worker gave no answer within {timeout:.0f} s, terminated")
+        return self.parent_remote.recv()
+
     def get_env_attr(self, key: str) -> Any:
         self.parent_remote.send(["getattr", key])
-        return self.parent_remote.recv()
+        return self._answer()
 
     def set_env_attr(self, key: str, value: Any) -> None:
         self.parent_remote.send(["setattr", {"key": key, "value": value}])
@@ -435,14 +448,7 @@ class SubprocEnvWorker(EnvWorker):
         Tuple[np.ndarray, dict],
         np.ndarray,
     ]:  # noqa:E125
-        # A worker that stays alive but never answers (hung while rendering) blocked two final evaluations for hours on
-        # 2026-12-02. After LIBERO_SIM_TIMEOUT seconds (default 300) it is terminated and an EOFError raised, which
-        # lifelong/metric.py treats like a dead worker: the task is evaluated again with fresh workers.
-        timeout = float(os.environ.get("LIBERO_SIM_TIMEOUT", 300))
-        if not self.parent_remote.poll(timeout):
-            self.process.terminate()
-            raise EOFError(f"simulator worker gave no answer within {timeout:.0f} s, terminated")
-        result = self.parent_remote.recv()
+        result = self._answer()
         if isinstance(result, tuple):
             if len(result) == 2:
                 obs, info = result
@@ -464,7 +470,7 @@ class SubprocEnvWorker(EnvWorker):
             super().seed(kwargs["seed"])
         self.parent_remote.send(["reset", kwargs])
 
-        result = self.parent_remote.recv()
+        result = self._answer()
         if isinstance(result, tuple):
             obs, info = result
             if self.share_memory:
@@ -479,18 +485,18 @@ class SubprocEnvWorker(EnvWorker):
     def seed(self, seed: Optional[int] = None) -> Optional[List[int]]:
         super().seed(seed)
         self.parent_remote.send(["seed", seed])
-        ret = self.parent_remote.recv()
+        ret = self._answer()
         return ret
 
     def render(self, **kwargs: Any) -> Any:
         self.parent_remote.send(["render", kwargs])
-        return self.parent_remote.recv()
+        return self._answer()
 
     def close_env(self) -> None:
         try:
             self.parent_remote.send(["close", None])
             # mp may be deleted so it may raise AttributeError
-            self.parent_remote.recv()
+            self._answer()
             self.process.join()
         except (BrokenPipeError, EOFError, AttributeError):
             pass
@@ -499,19 +505,19 @@ class SubprocEnvWorker(EnvWorker):
 
     def check_success(self):
         self.parent_remote.send(["check_success", None])
-        return self.parent_remote.recv()
+        return self._answer()
 
     def get_segmentation_of_interest(self, segmentation_image):
         self.parent_remote.send(["get_segmentation_of_interest", segmentation_image])
-        return self.parent_remote.recv()
+        return self._answer()
 
     def get_sim_state(self):
         self.parent_remote.send(["get_sim_state", None])
-        return self.parent_remote.recv()
+        return self._answer()
 
     def set_init_state(self, init_state):
         self.parent_remote.send(["set_init_state", init_state])
-        obs = self.parent_remote.recv()
+        obs = self._answer()
         if self.share_memory:
             obs = self._decode_obs()
         return obs
