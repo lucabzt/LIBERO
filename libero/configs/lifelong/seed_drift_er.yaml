@@ -19,7 +19,8 @@ seed_from_run: null
 # kmeans (medoids of the image latents) | temporal (evenly spread over the demos, members = time segment) |
 # trajectory (every seed_spacing frames along whole demos, few demos) | staggered_pairs (one seed per demo at a phase
 # that rotates across the demos, then a second seed at the opposite phase for evenly spread demos until the budget is
-# used; members = nearest seed of the demo, both directions)
+# used; members = nearest seed of the demo, both directions) | paired (two seeds half a demo apart at rotating phases in
+# seed budget / 2 demos spread over the dataset; members = nearest seed of the demo, other demos not replayed)
 seed_selection: kmeans
 # temporal seeds: instead of each segment's middle frame, demo k's seed at relative position (k + 0.5) / n_demos of its
 # segment, so the seeds cover all phases of the task across the demos

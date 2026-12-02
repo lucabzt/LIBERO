@@ -84,6 +84,30 @@ def temporal_seeds(demo, ts, n_seeds, stagger=False):
     return torch.tensor(seeds), assign
 
 
+def paired_seeds(demo, ts, n_seeds):
+    """
+    Two seeds per demo, half a demo apart, in n_seeds // 2 demos spread evenly over the dataset (all demos when the
+    budget allows): the i-th chosen demo gets seeds at relative positions r_i and r_i + 0.5 with r_i = (i + 0.5) / (2 D),
+    so across the demos the raw seeds cover every phase of the task evenly, and every covered demo holds a seed pair as
+    current-space supervision of the old task in both directions. Samples of a covered demo are assigned to the nearest
+    seed of their demo (at most about a quarter demo away); samples of the other demos get assign -1 (not replayed).
+    """
+    n_demo = int(demo.max()) + 1
+    lens = torch.bincount(demo, minlength=n_demo)
+    starts = torch.cumsum(lens, 0) - lens
+    n_cover = max(1, min(n_demo, n_seeds // 2))
+    chosen = torch.linspace(0, n_demo - 1, n_cover).round().long().unique()
+    seeds, assign = [], torch.full_like(demo, -1)
+    for i, k in enumerate(chosen.tolist()):
+        r = (i + 0.5) / (2 * len(chosen))
+        frames = ((torch.tensor([r, r + 0.5]) * (int(lens[k]) - 1)).round().long()).unique()
+        first = len(seeds)
+        seeds += (int(starts[k]) + frames).tolist()
+        t = torch.arange(int(lens[k]))
+        assign[int(starts[k]) + t] = first + (t[:, None] - frames[None]).abs().argmin(1)
+    return torch.tensor(seeds), assign
+
+
 def staggered_pair_seeds(demo, ts, n_seeds):
     """
     One seed per demo at relative position (k + 0.5) / n_demos of demo k (as temporal_seeds with stagger: across the
@@ -501,6 +525,11 @@ class SeedDriftER(ER):
             elif self.cfg.lifelong.seed_selection == "trajectory":
                 seeds, assign = trajectory_seeds(demo, ts, k, self.cfg.lifelong.get("seed_spacing", 32))
                 seeds, assign = seeds.to(X.device), assign.to(X.device)
+            elif self.cfg.lifelong.seed_selection == "paired":
+                seeds, assign = paired_seeds(demo, ts, k)
+                print(f"[info] SeedDriftER: paired seeds: {len(seeds)} seeds in {int((torch.bincount(demo[seeds]) > 0).sum())} "
+                      f"of {int(demo.max()) + 1} demos, {int((assign >= 0).float().mean() * 100)}% of the samples covered")
+                seeds, assign = seeds.to(X.device), assign.to(X.device)
             elif self.cfg.lifelong.seed_selection == "staggered_pairs":
                 seeds, assign = staggered_pair_seeds(demo, ts, k)
                 n_pairs = int((torch.bincount(demo[seeds]) > 1).sum())
@@ -658,8 +687,8 @@ class SeedDriftER(ER):
         uses_paths = self._flow() and (lc.drift_compensation == "pred_grad" or lc.get("latent_pred_self_replay", False)
                                         or lc.get("latent_pred_seed_pairs", False))
         if uses_paths:
-            assert lc.get("seed_selection", "kmeans") in ("temporal", "trajectory", "staggered_pairs"), \
-                "[error] action paths need temporal, trajectory or staggered_pairs seeds (same demo)"
+            assert lc.get("seed_selection", "kmeans") in ("temporal", "trajectory", "staggered_pairs", "paired"), \
+                "[error] action paths need temporal, trajectory, staggered_pairs or paired seeds (same demo)"
         seed_ds = Indexed(seed_all)
         if self._ar_len() > 0:
             self._setup_ar_tables()
