@@ -149,6 +149,29 @@ class DiffusionPolicy(BasePolicy):
         return self.dp.compute_loss(self._dp_batch(data), reduce_loss=(reduction == "mean"))
 
     @torch.no_grad()
+    def encode_latents(self, data):
+        """
+        Latent replay entries of a training batch: (global condition (B, D) as the U-Net sees it,
+        i.e. obs-encoder features of the normalized obs incl. the task embedding, and the
+        unnormalized action chunk (B, horizon, action_dim)). Call in eval mode (center crop).
+        """
+        batch = self._dp_batch(data)
+        nobs = self.dp.normalizer.normalize(batch["obs"])
+        return self.dp.obs_encoder(nobs), batch["action"]
+
+    def latent_dims(self):
+        """{obs key: feature dims in the global condition}, in the order of the condition."""
+        enc = self.dp.obs_encoder
+        keys = enc.rgb_keys + enc.low_dim_keys
+        meta = enc.shape_meta["obs"]
+        example = {
+            k: torch.zeros((1, meta[k]["horizon"]) + tuple(meta[k]["shape"]), device=enc.device)
+            for k in keys
+        }
+        with torch.no_grad():
+            return {k: int(enc.feature_by_key(example, k).shape[1]) for k in keys}
+
+    @torch.no_grad()
     def get_action(self, data):
         """
         Called once per env step with obs of shape (B, ...). Keeps the last

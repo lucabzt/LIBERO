@@ -26,6 +26,7 @@ from libero.lifelong.datasets import (
     SequenceVLDataset,
     get_dataset,
     get_normalizer_stats,
+    split_demos,
 )
 from libero.lifelong.metric import evaluate_loss, evaluate_success
 from libero.lifelong.report.interpret_results import write_run_report
@@ -42,7 +43,7 @@ from libero.lifelong.utils import (
 
 
 # algorithms whose state after a task is fully given by the policy checkpoint and end_task
-RESUMABLE_ALGOS = ["Sequential", "SingleTask", "ER", "RandER"]
+RESUMABLE_ALGOS = ["Sequential", "SingleTask", "ER", "RandER", "GenReplay"]
 
 
 def save_report(experiment_dir):
@@ -86,18 +87,21 @@ def main(hydra_cfg):
     manip_datasets = []
     descriptions = []
     shape_meta = None
+    # data.n_val_demos: the last demos of every task are left out of training
+    n_val_demos = cfg.data.get("n_val_demos", 0)
 
     for i in range(n_manip_tasks):
         # currently we assume tasks from same benchmark have the same shape_meta
         try:
+            dataset_path = os.path.join(cfg.folder, benchmark.get_task_demonstration(i))
+            train_demos = split_demos(dataset_path, n_val_demos)[0] if n_val_demos > 0 else None
             task_i_dataset, shape_meta = get_dataset(
-                dataset_path=os.path.join(
-                    cfg.folder, benchmark.get_task_demonstration(i)
-                ),
+                dataset_path=dataset_path,
                 obs_modality=cfg.data.obs.modality,
                 initialize_obs_utils=(i == 0),
                 seq_len=cfg.data.seq_len,
                 frame_stack=cfg.data.frame_stack,
+                demos=train_demos,
             )
         except Exception as e:
             print(
@@ -118,13 +122,16 @@ def main(hydra_cfg):
         # clone(): the embeddings are views of one tensor. Spawned DataLoader workers get
         # one fd per tensor storage, and Python < 3.9 rejects the resulting duplicate fds
         # ("bad value(s) in fds_to_keep") once several tasks share a DataLoader (multitask).
+        # data.truncate_obs: only the frame_stack obs frames the policy reads (see SequenceVLDataset)
+        obs_frames_only = bool(cfg.data.get("truncate_obs", False))
         datasets = [
-            SequenceVLDataset(ds, emb.clone())
+            SequenceVLDataset(ds, emb.clone(), obs_frames_only)
             for (ds, emb) in zip(manip_datasets, task_embs)
         ]
         n_demos = [data.n_demos for data in datasets]
         n_sequences = [data.total_num_sequences for data in datasets]
     else:  # group gsz manipulation tasks into a lifelong task, currently not used
+        assert n_val_demos == 0, "[error] data.n_val_demos needs task_group_size 1"
         assert (
             n_manip_tasks % gsz == 0
         ), f"[error] task_group_size does not divide n_tasks"
@@ -142,6 +149,8 @@ def main(hydra_cfg):
             )
 
     n_tasks = n_manip_tasks // gsz  # number of lifelong learning tasks
+    # tasks trained in this run (max_tasks: stop early, e.g. for smoke tests)
+    n_tasks_run = n_tasks if cfg.get("max_tasks") is None else min(cfg.max_tasks, n_tasks)
     print("\n=================== Lifelong Benchmark Information  ===================")
     print(f" Name: {benchmark.name}")
     print(f" # Tasks: {n_manip_tasks // gsz}")
@@ -180,8 +189,9 @@ def main(hydra_cfg):
             f"[error] resume is only supported for {RESUMABLE_ALGOS}"
         )
         result_summary = torch_load(result_file)
-        n_tasks_done = int(result_summary.get("n_tasks_evaluated", 0))
-        if n_tasks_done >= n_manip_tasks // gsz:
+        # eval.final_only runs count trained (not evaluated) tasks in n_tasks_trained
+        n_tasks_done = int(result_summary.get("n_tasks_trained", result_summary.get("n_tasks_evaluated", 0)))
+        if int(result_summary.get("n_tasks_evaluated", 0)) >= n_tasks_run:
             print(f"[info] {cfg.experiment_dir} is already finished, nothing to resume")
             return
         print(f"[info] resuming {cfg.experiment_dir} after task {n_tasks_done - 1}")
@@ -267,7 +277,11 @@ def main(hydra_cfg):
             torch.save(result_summary, os.path.join(cfg.experiment_dir, f"result.pt"))
             save_report(cfg.experiment_dir)
     else:
-        for i in range(n_tasks_done, n_tasks):
+        # eval.final_only: no evaluation after the single tasks, one evaluation of all tasks after
+        # the last one (only the last row of the confusion matrices is filled)
+        final_only = bool(cfg.eval.get("final_only", False))
+        assert not final_only or gsz == 1, "[error] eval.final_only needs task_group_size 1"
+        for i in range(n_tasks_done, n_tasks_run):
             print(f"[info] start training on task {i}")
             algo.train()
 
@@ -279,8 +293,14 @@ def main(hydra_cfg):
             result_summary["L_fwd"][i] = l_fwd
             t1 = time.time()
 
+            result_summary["n_tasks_trained"] = i + 1
+            if final_only:
+                # resume continues after this task (the checkpoint is saved by learn_one_task)
+                torch.save(result_summary, result_file)
+                print(f"[info] train time (min) {(t1-t0)/60:.1f}, no evaluation (eval.final_only)")
+
             # evalute on all seen tasks at the end of learning each task
-            if cfg.eval.eval:
+            if cfg.eval.eval and not final_only:
                 L = evaluate_loss(cfg, algo, benchmark, datasets[: i + 1])
                 t2 = time.time()
                 S = evaluate_success(
@@ -322,6 +342,28 @@ def main(hydra_cfg):
             previous_checkpoint = os.path.join(cfg.experiment_dir, f"task{i - 1}_model.pth")
             if not cfg.train.keep_all_checkpoints and os.path.exists(previous_checkpoint):
                 os.remove(previous_checkpoint)
+
+        if final_only and cfg.eval.eval and int(result_summary.get("n_tasks_evaluated", 0)) < n_tasks_run:
+            # all tasks trained (also when resuming a run whose final evaluation was interrupted)
+            i = n_tasks_run - 1
+            t0 = time.time()
+            L = evaluate_loss(cfg, algo, benchmark, datasets[: i + 1])
+            S = evaluate_success(
+                cfg=cfg,
+                algo=algo,
+                benchmark=benchmark,
+                task_ids=list(range(i + 1)),
+                result_summary=result_summary if cfg.eval.save_sim_states else None,
+            )
+            result_summary["L_conf_mat"][i][: i + 1] = L
+            result_summary["S_conf_mat"][i][: i + 1] = S
+            result_summary["final_success"] = float(np.mean(S))
+            result_summary["n_tasks_evaluated"] = i + 1
+            torch.save(result_summary, result_file)
+            print(f"[info] final evaluation time (min) {(time.time()-t0)/60:.1f}")
+            print(("[Final loss ] " + " %4.2f |" * (i + 1)) % tuple(L))
+            print(("[Final succ.] " + " %4.2f |" * (i + 1)) % tuple(S))
+            print(f"[info] final success rate (mean over all {i + 1} tasks): {np.mean(S):.3f}")
 
     print("[info] finished learning\n")
     if cfg.use_wandb:
