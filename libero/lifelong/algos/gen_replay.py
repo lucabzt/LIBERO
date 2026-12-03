@@ -4,24 +4,24 @@ GenReplay: seed replay plus generated latents, with one diffusion generator shar
 At the end of task j, all of its samples x are encoded with the current encoder F_j (eval mode):
   - seed_fraction of them (k-means medoids of the image latents) are kept raw: the seeds s
   - every other sample x (a "member" of its nearest seed s(x)) keeps only small side information:
-    its seed, action chunk, low-dim latent (proprio + task embedding, which do not drift) and
-    dt = (time of x - time of s(x)) / 50 in the demo
+    its seed, action chunk and low-dim latent (proprio + task embedding, which do not drift)
   - the offsets d(x) = F_j(x) - F_j(s(x)) of the image latents are not stored. The generator
     learns them instead: a diffusion model (DDIM noise schedule, MLP denoiser)
-    of d given F_j(s), proprio, action chunk, dt and task embedding. One generator for all tasks,
+    of d given F_j(s), proprio, action chunk and task embedding. One generator for all tasks,
     trained at the end of every task on the new task's offsets plus its own samples for the
     conditions of all older tasks (self-replay), the new task repeated to gen_new_task_share
     of the mix.
 
 While training task t, every batch is the current-task batch + replay_ratio * batch_size raw
 seeds of all past tasks (through the encoder F_t, with gradient) + one random member x per
-replayed seed, with the latent F_t(s) + G(F_j(s), proprio(x), action(x), dt(x), task) and the
+replayed seed, with the latent F_t(s) + G(F_j(s), proprio(x), action(x), task) and the
 action chunk of x. The seed latent F_t(s) carries the encoder gradient; the generated offset
 is a constant.
 
 Same method as SeedDriftER (branch seedDriftER) with drift_compensation=gen_grad, generator=cond,
-gen_shared=true, except: diffusion instead of rectified flow, and the offsets are generated in
-the latent space itself (standardized per task and dimension) instead of per-task PCA bases.
+gen_shared=true, except: diffusion instead of rectified flow, the offsets are generated in the
+latent space itself (standardized per task and dimension) instead of per-task PCA bases, and the
+generator is not conditioned on dt (the member's time distance to its seed).
 """
 import math
 import os
@@ -60,14 +60,6 @@ def kmeans_medoids(X, k, generator, iters=50, n_init=3):
         if inertia < best_inertia:
             best_inertia, best_C = inertia, C
     return torch.unique(torch.cdist(best_C, X).argmin(1))
-
-
-def time_in_demo(dataset):
-    """Timestep of every sample of a SequenceVLDataset within its demo (robomimic index maps)."""
-    sd = dataset.sequence_dataset
-    return torch.tensor(
-        [i - sd._demo_id_to_start_indices[sd._index_to_demo_id[i]] for i in range(len(sd))]
-    )
 
 
 class Indexed(Dataset):
@@ -191,12 +183,12 @@ class GenReplay(ER):
         return sum(dims[k] for k in rgb)
 
     @staticmethod
-    def _gen_cond(seed_latent, low, actions, dt):
-        """Generator condition: F_j(s), proprio + task embedding, action chunk, dt."""
-        return torch.cat([seed_latent, low, actions.flatten(1), dt[:, None]], 1)
+    def _gen_cond(seed_latent, low, actions):
+        """Generator condition: F_j(s), proprio + task embedding, action chunk."""
+        return torch.cat([seed_latent, low, actions.flatten(1)], 1)
 
     def _entry_cond(self, e):
-        return self._gen_cond(e["seed_latent"][e["member_seed"]], e["low"], e["actions"], e["dt"])
+        return self._gen_cond(e["seed_latent"][e["member_seed"]], e["low"], e["actions"])
 
     # ------------------------------------------------------------------ end of a task
     @torch.no_grad()
@@ -228,7 +220,6 @@ class GenReplay(ER):
         k = max(2, math.ceil(lc.seed_fraction * len(X)))
         seeds = kmeans_medoids(X, k, torch.Generator().manual_seed(self.cfg.seed * 1000 + task_id), n_init=lc.kmeans_n_init)
         assign = torch.cdist(X, X[seeds]).argmin(1)  # nearest seed of every sample
-        ts = time_in_demo(dataset).to(X.device)
         member = torch.ones(len(X), dtype=torch.bool, device=X.device)
         member[seeds] = False
         offsets = (X - X[seeds][assign])[member]
@@ -238,7 +229,6 @@ class GenReplay(ER):
             "member_seed": assign[member],
             "low": cond[member, R:],
             "actions": actions[member],
-            "dt": (ts - ts[seeds][assign]).float()[member] / 50.0,
             "mu": offsets.mean(0),
             "sd": offsets.std(0).clamp(min=1e-6),
         }
@@ -295,10 +285,9 @@ class GenReplay(ER):
         base = torch.cumsum(torch.tensor([0] + [len(e["seeds"]) for e in self.store[:-1]]), 0).tolist()
         self.seed_latent = torch.cat([e["seed_latent"] for e in self.store])
         self.m_seed = torch.cat([e["member_seed"] + b for e, b in zip(self.store, base)])
-        self.m_task = torch.cat([torch.full((len(e["dt"]),), j, device=dev) for j, e in enumerate(self.store)])
+        self.m_task = torch.cat([torch.full((len(e["member_seed"]),), j, device=dev) for j, e in enumerate(self.store)])
         self.m_low = torch.cat([e["low"] for e in self.store])
         self.m_actions = torch.cat([e["actions"] for e in self.store])
-        self.m_dt = torch.cat([e["dt"] for e in self.store])
         self.mu = torch.stack([e["mu"] for e in self.store])
         self.sd = torch.stack([e["sd"] for e in self.store])
         # members of every seed's cluster: m_order[start[s]: start[s] + count[s]]
@@ -321,7 +310,7 @@ class GenReplay(ER):
         cnt = self.count[sidx]
         r = (torch.rand(len(sidx), device=sidx.device, generator=self.rng) * cnt.clamp(min=1)).long()
         mem = self.m_order[(self.start[sidx] + r)[cnt > 0]]
-        C = self._gen_cond(self.seed_latent[self.m_seed[mem]], self.m_low[mem], self.m_actions[mem], self.m_dt[mem])
+        C = self._gen_cond(self.seed_latent[self.m_seed[mem]], self.m_low[mem], self.m_actions[mem])
         task = self.m_task[mem]
         offsets = self.gen.sample(C, self.cfg.lifelong.gen_sample_steps, self.rng) * self.sd[task] + self.mu[task]
 
