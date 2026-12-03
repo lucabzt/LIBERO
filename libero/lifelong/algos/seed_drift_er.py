@@ -1209,8 +1209,9 @@ class SeedDriftER(ER):
         cur = torch.cat([self.policy.encode_latents(d)[0].float() for d in self.seed_batches])
         self.policy.train(was_training)
         code = None if self.old_code is None else self.old_code[self.old_base[self.lat_task] + self.lat_sample]
+        chained = self._ar_len() > 0 and self.cfg.lifelong.get("latent_pred_self_replay_chained", False)
         keep = torch.arange(len(self.lat_dsteps), device=self.lat_dsteps.device)
-        if self._ar_len() > 0:  # single steps only: members at most ar_len frames from their seed
+        if self._ar_len() > 0 and not chained:  # single steps only: members at most ar_len frames from their seed
             keep = keep[self.lat_dsteps.abs() <= self._ar_len()]
         n_steps = self.cfg.lifelong.get("latent_pred_sample_steps", 10)
         conds, ys = [], []
@@ -1218,8 +1219,15 @@ class SeedDriftER(ER):
         # anchor) ran out of GPU memory at the start of task 9 next to another run's evaluation (sg10s_ar16anchor)
         for i in range(0, len(keep), 4096):
             k = keep[i: i + 4096]
-            c = self._flow_cond(cur[self.lat_seed[k], :R], cur[self.lat_seed[k], R:R + P], self.lat_low[k, :P],
-                                self.lat_path[k], self.lat_dsteps[k], None if code is None else code[k])
+            if chained:
+                # lifelong.latent_pred_self_replay_chained: every member, the last step of the head's own chain from the
+                # seed (the step the head trains on); for members within one step the same condition as below
+                c, _ = self._ar_last_step(cur[self.lat_seed[k], :R], self.seed_g[self.lat_seed[k]],
+                                          self.old_base[self.lat_task[k]] + self.lat_sample[k], self.old_prop,
+                                          self.old_steps, self.old_code)
+            else:
+                c = self._flow_cond(cur[self.lat_seed[k], :R], cur[self.lat_seed[k], R:R + P], self.lat_low[k, :P],
+                                    self.lat_path[k], self.lat_dsteps[k], None if code is None else code[k])
             ys.append(self._get_latent_head().sample(c, n_steps, self.lat_gen))
             conds.append(c.half())
         self.sr_cond, self.sr_y = torch.cat(conds), torch.cat(ys)
