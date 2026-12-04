@@ -491,7 +491,11 @@ class SeedDriftER(ER):
                 demo, _ = demo_and_time(dataset)
                 self.cur_demo = demo.to(self.cfg.device)
                 self.cur_codes = nn.Parameter(torch.zeros(int(demo.max()) + 1, self._code_dim(), device=self.cfg.device))
-        if self.cfg.lifelong.get("latent_pred_weight", 0.0) > 0:
+        # lifelong.latent_pred_current_end_only: no current-task pairs during the task (the head learns the finished task
+        # in its end-of-task training on the stored latents), so the replay of old tasks during task t comes from a head
+        # that is not pulled toward task t's scenes; seed pairs and self-replay of the old tasks stay
+        if self.cfg.lifelong.get("latent_pred_weight", 0.0) > 0 and not self.cfg.lifelong.get(
+                "latent_pred_current_end_only", False):
             dataset = WithPartner(dataset, self.cfg.lifelong.latent_pred_max_dt,
                                   self.cfg.lifelong.get("latent_pred_signed", False), self._path_len() if self._flow() else 0,
                                   self._shape_dt())
