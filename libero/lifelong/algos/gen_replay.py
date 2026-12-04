@@ -9,8 +9,7 @@ At the end of task j, all of its samples x are encoded with the current encoder 
     learns them instead: a diffusion model (DDIM noise schedule, MLP denoiser)
     of d given F_j(s), proprio, action chunk and task embedding. One generator for all tasks,
     trained at the end of every task on the new task's offsets plus its own samples for the
-    conditions of all older tasks (self-replay), the new task repeated to gen_new_task_share
-    of the mix.
+    conditions of all older tasks (self-replay), the new task gen_new_task_share of every batch.
 
 While training task t, every batch is the current-task batch + replay_ratio * batch_size raw
 seeds of all past tasks (through the encoder F_t, with gradient) + one random member x per
@@ -134,20 +133,28 @@ class OffsetDiffusion(nn.Module):
         t = time_emb(t.float() / self.scheduler.config.num_train_timesteps)
         return self.net(torch.cat([y_t, t], 1), c)
 
-    def fit(self, Y, C, steps, lr=3e-4, bs=512, seed=0):
-        """Denoising training on targets Y given conditions C, from the current weights."""
+    def fit(self, Y, C, steps, lr=3e-4, bs=512, seed=0, Y_old=None, C_old=None, new_share=1.0):
+        """
+        Denoising training on targets Y given conditions C, from the current weights. With Y_old /
+        C_old (self-replay), every batch is new_share from (Y, C) and the rest from (Y_old, C_old),
+        drawn by index (no repeated copies of the data on the GPU).
+        """
         g = torch.Generator(device=Y.device).manual_seed(seed)
         opt = torch.optim.AdamW(self.parameters(), lr=lr, weight_decay=1e-4)
         sched = torch.optim.lr_scheduler.OneCycleLR(opt, lr, total_steps=steps, pct_start=0.05)
+        n_new = bs if Y_old is None else round(new_share * bs)
         self.train()
         for _ in range(steps):
-            i = torch.randint(0, len(Y), (bs,), device=Y.device, generator=g)
-            noise = torch.randn(Y[i].shape, device=Y.device, generator=g)
+            i = torch.randint(0, len(Y), (n_new,), device=Y.device, generator=g)
+            y, c = Y[i], C[i]
+            if Y_old is not None:
+                j = torch.randint(0, len(Y_old), (bs - n_new,), device=Y.device, generator=g)
+                y, c = torch.cat([y, Y_old[j]]), torch.cat([c, C_old[j]])
+            noise = torch.randn(y.shape, device=Y.device, generator=g)
             t = torch.randint(0, self.scheduler.config.num_train_timesteps, (bs,), device=Y.device, generator=g)
-            y = Y[i]
             target = {"epsilon": noise, "sample": y,
                       "v_prediction": self.scheduler.get_velocity(y, noise, t)}[self.scheduler.config.prediction_type]
-            loss = F.mse_loss(self.pred(self.scheduler.add_noise(y, noise, t), t, C[i]), target)
+            loss = F.mse_loss(self.pred(self.scheduler.add_noise(y, noise, t), t, c), target)
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -237,19 +244,17 @@ class GenReplay(ER):
         if self.gen is None:
             self.gen = self._new_generator(e)
         Y, C = (offsets - e["mu"]) / e["sd"], self._entry_cond(e)
-        n_old = 0
+        Y_old = C_old = None
         if self.store:
             C_old = torch.cat([self._entry_cond(old) for old in self.store])
             g = torch.Generator(device=C_old.device).manual_seed(self.cfg.seed * 1000 + task_id)
             Y_old = torch.cat([self.gen.sample(C_old[i: i + 4096], lc.gen_sample_steps, g)
                                for i in range(0, len(C_old), 4096)])
-            share = lc.gen_new_task_share
-            reps = max(1, round(share / (1 - share) * len(Y_old) / len(Y)))
-            Y, C = torch.cat([Y.repeat(reps, 1), Y_old]), torch.cat([C.repeat(reps, 1), C_old])
-            n_old = len(Y_old)
         # trained only here: the policy's optimizer does not hold its parameters, and replay samples
         # from it under no_grad
-        loss = self.gen.fit(Y, C, lc.gen_train_steps, seed=self.cfg.seed * 1000 + task_id)
+        loss = self.gen.fit(Y, C, lc.gen_train_steps, seed=self.cfg.seed * 1000 + task_id,
+                            Y_old=Y_old, C_old=C_old, new_share=lc.gen_new_task_share)
+        n_old = 0 if Y_old is None else len(Y_old)
 
         os.makedirs(folder, exist_ok=True)
         torch.save(self.gen.state_dict(), gen_path)
