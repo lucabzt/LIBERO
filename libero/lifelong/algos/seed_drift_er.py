@@ -1556,6 +1556,14 @@ class SeedDriftER(ER):
                     c = self._flow_cond(seed_img.detach(), cond[n_cur:, R:R + P][valid].detach(),
                                         self.lat_low[mem][:, :P], self.lat_path[mem], self.lat_dsteps[mem])
                     off = self.latent_head.sample(c, self.cfg.lifelong.get("latent_pred_sample_steps", 10), self.lat_gen)
+                if self.cfg.lifelong.get("latent_pred_keep_seed_agentview", False):
+                    # the replayed member keeps its seed's agentview latent, only the other cameras (wrist) get the
+                    # generated offset: on Object the generated agentview part decayed and pulled old tasks' replay
+                    # toward the newest tasks' scenes (analysis/latent_visualization, results/object_ar32_paired)
+                    if not hasattr(self, "first_camera_dims"):
+                        self.first_camera_dims = self.policy.latent_dims()[self.cfg.data.obs.modality.rgb[0]]
+                    off = off.clone()
+                    off[:, : self.first_camera_dims] = 0
                 if os.environ.get("SDR_NAN_DEBUG"):
                     self.dbg_off_max = off.abs().max().item()
                     self.dbg_seed_max = seed_img.detach().abs().max().item()
