@@ -260,6 +260,8 @@ class GenReplay(ER):
         torch.save(self.gen.state_dict(), gen_path)
         torch.save(e, entry_path)  # written last: marks the task as complete for resume
         self.store.append(e)
+        # return the generator stage's cached GPU memory: runs share a GPU with each other's simulators
+        torch.cuda.empty_cache()
         n_gen = sum(p.numel() for p in self.gen.parameters())
         print(f"[info] GenReplay: task {task_id}: {len(seeds)} k-means seeds of {len(X)} samples "
               f"({len(seeds) / len(X):.2%}); generator ({n_gen / 1e6:.1f} M params, {2 * n_gen / 1e6:.0f} MB fp16) "

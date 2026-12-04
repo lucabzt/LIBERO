@@ -346,6 +346,8 @@ def main(hydra_cfg):
         if final_only and cfg.eval.eval and int(result_summary.get("n_tasks_evaluated", 0)) < n_tasks_run:
             # all tasks trained (also when resuming a run whose final evaluation was interrupted)
             i = n_tasks_run - 1
+            # the simulator workers render on this GPU, possibly next to other runs' training
+            torch.cuda.empty_cache()
             t0 = time.time()
             L = evaluate_loss(cfg, algo, benchmark, datasets[: i + 1])
             S = evaluate_success(
