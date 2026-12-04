@@ -69,6 +69,21 @@ def final_eval_lock(cfg):
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+def fit_eval_procs(cfg, worker_mb=600, reserve_mb=1000):
+    """
+    Lower eval.num_procs to the simulator workers the GPU's free memory holds (they render on this GPU,
+    possibly next to other runs' training; 17 workers did not fit into 5.7 GB). The same n_eval
+    episodes / init states are evaluated (metric.py counts the first n_eval), only fewer at a time.
+    """
+    if not torch.cuda.is_available():
+        return
+    free_mb = torch.cuda.mem_get_info()[0] / 2**20
+    n = max(1, min(cfg.eval.num_procs, int((free_mb - reserve_mb) // worker_mb)))
+    if n < cfg.eval.num_procs:
+        print(f"[info] {free_mb:.0f} MB free on the GPU: evaluating with {n} instead of {cfg.eval.num_procs} simulator workers")
+        cfg.eval.num_procs = n
+
+
 # algorithms whose state after a task is fully given by the policy checkpoint and end_task
 RESUMABLE_ALGOS = ["Sequential", "SingleTask", "ER", "RandER", "GenReplay"]
 
@@ -376,6 +391,7 @@ def main(hydra_cfg):
             # the simulator workers render on this GPU, possibly next to other runs' training
             torch.cuda.empty_cache()
             with final_eval_lock(cfg):
+                fit_eval_procs(cfg)
                 t0 = time.time()
                 L = evaluate_loss(cfg, algo, benchmark, datasets[: i + 1])
                 S = evaluate_success(
