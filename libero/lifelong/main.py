@@ -343,6 +343,9 @@ def main(hydra_cfg):
 
             # evalute on all seen tasks at the end of learning each task
             if cfg.eval.eval and not final_only:
+                # the simulator workers render on this GPU: same safeguards as the final evaluation
+                torch.cuda.empty_cache()
+                fit_eval_procs(cfg)
                 L = evaluate_loss(cfg, algo, benchmark, datasets[: i + 1])
                 t2 = time.time()
                 S = evaluate_success(
