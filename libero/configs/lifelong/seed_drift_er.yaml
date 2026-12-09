@@ -29,8 +29,11 @@ seed_selection: kmeans
 seed_partner_share: 0.333
 seed_partner_delta: 32
 # members of every layout reassigned: latent (nearest seed in latent space, any demo) | demo (nearest seed in time
-# within the own demo, seedless demos not replayed; needed by path generators) | null (the layout's own rule)
+# within the own demo, seedless demos not replayed; needed by path generators) | hybrid (the own demo's nearest seed
+# where there is one within seed_assign_reach frames, else the nearest seed in latent space; with pred_grad the first
+# are AR-replayed, the others get noise_grad offsets) | null (the layout's own rule)
 seed_assign: null
+seed_assign_reach: null
 # temporal seeds: instead of each segment's middle frame, demo k's seed at relative position (k + 0.5) / n_demos of its
 # segment, so the seeds cover all phases of the task across the demos
 seed_stagger: false

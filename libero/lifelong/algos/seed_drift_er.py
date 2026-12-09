@@ -191,6 +191,20 @@ def demo_assign(demo, seeds):
     return assign
 
 
+def hybrid_assign(X, demo, seeds, reach=None):
+    """
+    The nearest seed of the sample's own demo where there is one within `reach` frames (None: any distance), else the
+    nearest seed in latent space (any demo).
+    """
+    own = demo_assign(demo, seeds.cpu()).to(X.device)
+    latent = torch.cdist(X, X[seeds]).argmin(1)
+    idx = torch.arange(len(demo), device=X.device)
+    use_own = own >= 0
+    if reach is not None:
+        use_own &= (idx - seeds[own.clamp(min=0)]).abs() <= reach
+    return torch.where(use_own, own, latent)
+
+
 class Indexed(torch.utils.data.Dataset):
     """A dataset whose samples also carry their index (seed_index)."""
 
@@ -611,6 +625,11 @@ class SeedDriftER(ER):
                 assign = demo_assign(demo, seeds.cpu()).to(X.device)
                 print(f"[info] SeedDriftER: members of their demo's nearest seed, "
                       f"{int((assign >= 0).float().mean() * 100)}% of the samples covered")
+            elif rule == "hybrid":
+                assign = hybrid_assign(X, demo, seeds, self.cfg.lifelong.get("seed_assign_reach", None))
+                same = demo.to(X.device)[seeds[assign]] == demo.to(X.device)
+                print(f"[info] SeedDriftER: {int(same.float().mean() * 100)}% of the samples with a seed of their own "
+                      f"demo (AR replay), the rest with the nearest seed in latent space")
             ts = ts.to(X.device)
             dt = (ts - ts[seeds][assign]).float() / 50.0
             entry = {"cond": cond, "actions": acts, "seeds": seeds, "assign": assign, "dt": dt}
@@ -759,9 +778,11 @@ class SeedDriftER(ER):
                                         or lc.get("latent_pred_seed_pairs", False))
         if uses_paths:
             assert (lc.get("seed_selection", "kmeans") in ("temporal", "trajectory", "staggered_pairs", "paired")
-                    or lc.get("seed_assign", None) == "demo"), \
+                    or lc.get("seed_assign", None) in ("demo", "hybrid")), \
                 "[error] action paths need members of a seed of their demo (temporal, trajectory, staggered_pairs, " \
                 "paired seeds or seed_assign=demo)"
+            assert lc.get("seed_assign", None) != "hybrid" or self._ar_len() > 0, \
+                "[error] seed_assign=hybrid replays own-demo members with the AR chain only (latent_pred_ar_len > 0)"
         seed_ds = Indexed(seed_all)
         if self._ar_len() > 0:
             self._setup_ar_tables()
@@ -808,6 +829,7 @@ class SeedDriftER(ER):
         self.lat_actions, self.lat_task, self.lat_seed = torch.cat(acts), torch.cat(task_of), torch.cat(seed_of)
         self.lat_dt = torch.cat([e["dt"][self._nonseed(e)] for e in self.store])
         self.lat_sample = torch.cat(sample_of)  # index of every replayed latent in its task's dataset
+        self.lat_same = self._members_of_own_demo()
         self.seed_task, self.seed_stale = torch.cat(self.seed_task), torch.cat(self.seed_stale)
         self.seed_var = self.seed_stale.var(0).mean().clamp(min=1e-8)  # scale of the seed distillation loss
         self.lat_gen = torch.Generator(device=dev).manual_seed(self.cfg.seed + task)
@@ -850,6 +872,24 @@ class SeedDriftER(ER):
               f"compensation {self.cfg.lifelong.drift_compensation}, "
               f"{self.replay_cost['buffer_bytes'] / 1e6:.1f} MB (all raw: "
               f"{self.replay_cost['buffer_bytes_if_all_raw'] / 1e6:.1f} MB)")
+
+    def _members_of_own_demo(self):
+        """
+        Per replayed latent: is its seed in its own demo (an action path exists, AR replay)? Only seed_assign=hybrid
+        mixes both; every other layout's members are all of one kind (all True: paths are used only by path layouts).
+        """
+        dev = self.cfg.device
+        if self.cfg.lifelong.get("seed_assign", None) != "hybrid":
+            return torch.ones(sum(int(self._nonseed(e).sum()) for e in self.store), dtype=torch.bool, device=dev)
+        same = []
+        for ds, e in zip(self.datasets, self.store):
+            ns = torch.nonzero(self._nonseed(e)).squeeze(1)
+            demo = demo_and_time(ds)[0].to(dev)
+            same.append(demo[ns] == demo[e["seeds"][e["assign"][ns]]])
+        same = torch.cat(same)
+        print(f"[info] SeedDriftER hybrid replay: {int(same.sum())} of {len(same)} replayed latents from a seed of their "
+              f"own demo (AR), the rest noise around the nearest seed in latent space")
+        return same
 
     @staticmethod
     def _nonseed(e):
@@ -1283,9 +1323,9 @@ class SeedDriftER(ER):
         self.policy.train(was_training)
         code = None if self.old_code is None else self.old_code[self.old_base[self.lat_task] + self.lat_sample]
         chained = self._ar_len() > 0 and self.cfg.lifelong.get("latent_pred_self_replay_chained", False)
-        keep = torch.arange(len(self.lat_dsteps), device=self.lat_dsteps.device)
+        keep = torch.nonzero(self.lat_same).squeeze(1)  # hybrid: members of another demo's seed have no action path
         if self._ar_len() > 0 and not chained:  # single steps only: members at most ar_len frames from their seed
-            keep = keep[self.lat_dsteps.abs() <= self._ar_len()]
+            keep = keep[self.lat_dsteps[keep].abs() <= self._ar_len()]
         n_steps = self.cfg.lifelong.get("latent_pred_sample_steps", 10)
         conds, ys = [], []
         # in chunks, and the conditions kept in fp16: one condition tensor of all members (2048-d latent twice with the
@@ -1617,10 +1657,14 @@ class SeedDriftER(ER):
                 if self._ar_len() > 0:  # chained steps from the seed to the member
                     z0 = seed_img.detach()
                     x_g = self.old_base[self.lat_task[mem]] + self.lat_sample[mem]
-                    z, _ = self._ar_chain(z0, self.seed_g[self.lat_seed[mem]], x_g, self.old_prop, self.old_steps,
-                                          code=self.old_code,
-                                          to_last_step=False)
-                    off = z - z0
+                    same = self.lat_same[mem]  # hybrid: members of another demo's seed get noise instead
+                    off = torch.zeros_like(z0)
+                    if same.any():
+                        z, _ = self._ar_chain(z0[same], self.seed_g[self.lat_seed[mem[same]]], x_g[same], self.old_prop,
+                                              self.old_steps, code=self.old_code, to_last_step=False)
+                        off[same] = z - z0[same]
+                    if not same.all():
+                        off[~same] = self._step_offsets("noise_grad", mem[~same])
                 else:
                     c = self._flow_cond(seed_img.detach(), cond[n_cur:, R:R + P][valid].detach(),
                                         self.lat_low[mem][:, :P], self.lat_path[mem], self.lat_dsteps[mem])
