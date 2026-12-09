@@ -540,6 +540,10 @@ class SeedDriftER(ER):
                 print(f"[info] SeedDriftER: staggered_pairs seeds: {len(seeds)} seeds in {int(demo.max()) + 1} demos, "
                       f"{n_pairs} demos with a second seed")
                 seeds, assign = seeds.to(X.device), assign.to(X.device)
+            elif self.cfg.lifelong.seed_selection == "random":
+                g = torch.Generator().manual_seed(self.cfg.seed * 1000 + task_id)
+                seeds = torch.randperm(X.shape[0], generator=g)[:k].sort().values.to(X.device)
+                assign = torch.cdist(X, X[seeds]).argmin(1)
             else:
                 g = torch.Generator().manual_seed(self.cfg.seed * 1000 + task_id)
                 seeds = kmeans_medoids(X, k, g, n_init=self.cfg.lifelong.kmeans_n_init).to(X.device)
