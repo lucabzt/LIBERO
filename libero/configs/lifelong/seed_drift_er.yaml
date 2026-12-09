@@ -26,6 +26,11 @@ seed_from_run: null
 # partner seed_partner_delta frames from randomly chosen anchors in the same demo: raw same-demo pairs at the AR step;
 # members = nearest seed in latent space)
 seed_selection: kmeans
+# | facility (greedy facility location on latent cost + seed_facility_cross for a seed of another demo + seed_facility_time
+# per 100 frames within the demo: with the default cross cost every demo gets a seed, placed where its own frames are
+# cheapest to reach; use with seed_assign=hybrid or demo)
+seed_facility_cross: 10.0
+seed_facility_time: 0.2
 seed_partner_share: 0.333
 seed_partner_delta: 32
 # members of every layout reassigned: latent (nearest seed in latent space, any demo) | demo (nearest seed in time

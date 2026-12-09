@@ -191,6 +191,34 @@ def demo_assign(demo, seeds):
     return assign
 
 
+def facility_seeds(X, demo, k, cross_demo_cost=10.0, time_cost=0.2):
+    """
+    Greedy facility location: k seeds minimizing the sum over all samples of the cost to their cheapest seed, cost(x, s)
+    = |X(x) - X(s)|^2 / (2 * total variance) + cross_demo_cost if x and s are in different demos, else time_cost *
+    |t(x) - t(s)| / 100 (samples of a demo are consecutive, so index distance = time distance). A large cross_demo_cost
+    gives every demo a seed first and places each where its own demo's frames are cheapest to reach.
+    """
+    lat = X.float()
+    scale = 2 * (lat - lat.mean(0)).pow(2).sum(1).mean()
+    cost = torch.cdist(lat, lat).pow(2) / scale
+    d = demo.to(lat.device)
+    idx = torch.arange(len(d), device=lat.device)
+    same = d[:, None] == d[None]
+    cost += torch.where(same, time_cost * (idx[:, None] - idx[None]).abs().float() / 100,
+                        torch.full_like(cost, cross_demo_cost))
+    del same
+    best = torch.full((len(d),), cost.max().item() + cross_demo_cost + 1, device=lat.device)
+    seeds = []
+    for _ in range(k):
+        gain = (best[None] - cost).clamp(min=0).sum(1)
+        if seeds:
+            gain[torch.tensor(seeds, device=lat.device)] = -1
+        s = int(gain.argmax())
+        seeds.append(s)
+        best = torch.minimum(best, cost[s])
+    return torch.tensor(sorted(seeds))
+
+
 def hybrid_assign(X, demo, seeds, reach=None):
     """
     The nearest seed of the sample's own demo where there is one within `reach` frames (None: any distance), else the
@@ -607,6 +635,12 @@ class SeedDriftER(ER):
                 g = torch.Generator().manual_seed(self.cfg.seed * 1000 + task_id)
                 seeds = torch.randperm(X.shape[0], generator=g)[:k].sort().values.to(X.device)
                 assign = torch.cdist(X, X[seeds]).argmin(1)
+            elif self.cfg.lifelong.seed_selection == "facility":
+                seeds = facility_seeds(X, demo, k, self.cfg.lifelong.get("seed_facility_cross", 10.0),
+                                       self.cfg.lifelong.get("seed_facility_time", 0.2)).to(X.device)
+                assign = torch.cdist(X, X[seeds]).argmin(1)
+                print(f"[info] SeedDriftER: facility seeds: {len(seeds)} seeds in "
+                      f"{int(demo[seeds.cpu()].unique().numel())} of {int(demo.max()) + 1} demos")
             elif self.cfg.lifelong.seed_selection.endswith("_partners"):
                 seeds = self._partner_layout(X, demo, ts, k, task_id).to(X.device)
                 assign = torch.cdist(X, X[seeds]).argmin(1)
