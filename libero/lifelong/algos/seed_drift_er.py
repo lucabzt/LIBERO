@@ -161,6 +161,36 @@ def trajectory_seeds(demo, ts, n_seeds, spacing):
     return torch.tensor(seeds), assign
 
 
+def with_partners(anchors, demo, k, delta, generator):
+    """
+    anchors plus a partner `delta` frames after (near the demo's end: before) randomly chosen anchors in the same demo,
+    until k seeds: raw same-demo pairs at the generator's step (current-space supervision), every partner raw as well.
+    """
+    taken = torch.zeros(len(demo), dtype=torch.bool)
+    taken[anchors] = True
+    partners = []
+    for a in anchors[torch.randperm(len(anchors), generator=generator)].tolist():
+        if len(anchors) + len(partners) >= k:
+            break
+        for p in (a + delta, a - delta):
+            if 0 <= p < len(demo) and demo[p] == demo[a] and not taken[p]:
+                taken[p] = True
+                partners.append(p)
+                break
+    return torch.cat([anchors, torch.tensor(partners, dtype=torch.long)]).unique().sort().values
+
+
+def demo_assign(demo, seeds):
+    """Every sample's nearest seed (index into seeds) in time within its own demo; -1 where the demo has no seed."""
+    assign = torch.full((len(demo),), -1, dtype=torch.long)
+    seed_demo = demo[seeds]
+    for d in seed_demo.unique().tolist():
+        frames = torch.nonzero(demo == d).squeeze(1)
+        own = torch.nonzero(seed_demo == d).squeeze(1)
+        assign[frames] = own[(frames[:, None] - seeds[own][None]).abs().argmin(1)]
+    return assign
+
+
 class Indexed(torch.utils.data.Dataset):
     """A dataset whose samples also carry their index (seed_index)."""
 
@@ -470,6 +500,25 @@ class SeedDriftER(ER):
         self.policy.train(was_training)
         return torch.cat(conds), torch.cat(acts)
 
+    def _partner_layout(self, X, demo, ts, k, task_id):
+        """
+        seed_selection=<base>_partners (base kmeans | random | temporal): the base layout with k - seed_partner_share * k
+        anchors, plus partners seed_partner_delta frames from randomly chosen anchors in the same demo up to k seeds.
+        """
+        lc = self.cfg.lifelong
+        g = torch.Generator().manual_seed(self.cfg.seed * 1000 + task_id)
+        n_anchor = k - round(k * lc.get("seed_partner_share", 1 / 3))
+        base = lc.seed_selection[: -len("_partners")]
+        if base == "kmeans":
+            anchors = kmeans_medoids(X, n_anchor, g, n_init=lc.kmeans_n_init)
+        elif base == "random":
+            anchors = torch.randperm(X.shape[0], generator=g)[:n_anchor]
+        elif base == "temporal":
+            anchors = temporal_seeds(demo, ts, n_anchor)[0]
+        else:
+            raise ValueError(f"[error] unknown seed_selection {lc.seed_selection}")
+        return with_partners(anchors.cpu().unique(), demo, k, lc.get("seed_partner_delta", 32), g)
+
     def _image_dim(self):
         if not hasattr(self, "R"):
             dims = self.policy.latent_dims()
@@ -544,10 +593,24 @@ class SeedDriftER(ER):
                 g = torch.Generator().manual_seed(self.cfg.seed * 1000 + task_id)
                 seeds = torch.randperm(X.shape[0], generator=g)[:k].sort().values.to(X.device)
                 assign = torch.cdist(X, X[seeds]).argmin(1)
+            elif self.cfg.lifelong.seed_selection.endswith("_partners"):
+                seeds = self._partner_layout(X, demo, ts, k, task_id).to(X.device)
+                assign = torch.cdist(X, X[seeds]).argmin(1)
+                n_pairs = int((torch.bincount(demo[seeds.cpu()]) > 1).sum())
+                print(f"[info] SeedDriftER: {self.cfg.lifelong.seed_selection} seeds: {len(seeds)} seeds in "
+                      f"{int(demo[seeds.cpu()].unique().numel())} of {int(demo.max()) + 1} demos, {n_pairs} demos with "
+                      f"several seeds")
             else:
                 g = torch.Generator().manual_seed(self.cfg.seed * 1000 + task_id)
                 seeds = kmeans_medoids(X, k, g, n_init=self.cfg.lifelong.kmeans_n_init).to(X.device)
                 assign = torch.cdist(X, X[seeds]).argmin(1)  # index into seeds
+            rule = self.cfg.lifelong.get("seed_assign", None)
+            if rule == "latent":
+                assign = torch.cdist(X, X[seeds]).argmin(1)
+            elif rule == "demo":
+                assign = demo_assign(demo, seeds.cpu()).to(X.device)
+                print(f"[info] SeedDriftER: members of their demo's nearest seed, "
+                      f"{int((assign >= 0).float().mean() * 100)}% of the samples covered")
             ts = ts.to(X.device)
             dt = (ts - ts[seeds][assign]).float() / 50.0
             entry = {"cond": cond, "actions": acts, "seeds": seeds, "assign": assign, "dt": dt}
@@ -695,8 +758,10 @@ class SeedDriftER(ER):
         uses_paths = self._flow() and (lc.drift_compensation == "pred_grad" or lc.get("latent_pred_self_replay", False)
                                         or lc.get("latent_pred_seed_pairs", False))
         if uses_paths:
-            assert lc.get("seed_selection", "kmeans") in ("temporal", "trajectory", "staggered_pairs", "paired"), \
-                "[error] action paths need temporal, trajectory, staggered_pairs or paired seeds (same demo)"
+            assert (lc.get("seed_selection", "kmeans") in ("temporal", "trajectory", "staggered_pairs", "paired")
+                    or lc.get("seed_assign", None) == "demo"), \
+                "[error] action paths need members of a seed of their demo (temporal, trajectory, staggered_pairs, " \
+                "paired seeds or seed_assign=demo)"
         seed_ds = Indexed(seed_all)
         if self._ar_len() > 0:
             self._setup_ar_tables()

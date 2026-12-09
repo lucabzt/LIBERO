@@ -21,8 +21,16 @@ seed_from_run: null
 # trajectory (every seed_spacing frames along whole demos, few demos) | staggered_pairs (one seed per demo at a phase
 # that rotates across the demos, then a second seed at the opposite phase for evenly spread demos until the budget is
 # used; members = nearest seed of the demo, both directions) | paired (two seeds half a demo apart at rotating phases in
-# seed budget / 2 demos spread over the dataset; members = nearest seed of the demo, other demos not replayed)
+# seed budget / 2 demos spread over the dataset; members = nearest seed of the demo, other demos not replayed) |
+# kmeans_partners / random_partners / temporal_partners (that layout with (1 - seed_partner_share) of the budget, plus a
+# partner seed_partner_delta frames from randomly chosen anchors in the same demo: raw same-demo pairs at the AR step;
+# members = nearest seed in latent space)
 seed_selection: kmeans
+seed_partner_share: 0.333
+seed_partner_delta: 32
+# members of every layout reassigned: latent (nearest seed in latent space, any demo) | demo (nearest seed in time
+# within the own demo, seedless demos not replayed; needed by path generators) | null (the layout's own rule)
+seed_assign: null
 # temporal seeds: instead of each segment's middle frame, demo k's seed at relative position (k + 0.5) / n_demos of its
 # segment, so the seeds cover all phases of the task across the demos
 seed_stagger: false
