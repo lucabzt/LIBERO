@@ -1719,6 +1719,10 @@ class SeedDriftER(ER):
             if mode == "oracle_grad":
                 lat, lat_act = self._oracle_latents()
             else:
+                # lifelong.member_encoder_grad=false: the replayed members train the U-Net only, the encoder learns old
+                # tasks from the raw seeds with their own actions (as oracle_grad), not a seed frame toward its members'
+                if not self.cfg.lifelong.get("member_encoder_grad", True):
+                    seed_img = seed_img.detach()
                 lat = torch.cat([seed_img + off, low], dim=1)
             global_cond = torch.cat([cond, lat], dim=0)
             actions = torch.cat([batch["action"], lat_act], dim=0)

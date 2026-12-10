@@ -118,6 +118,10 @@ latent_pred_sample_steps: 10
 # false: the flow head reads detached latents (current- and old-task terms), a pure generator that does not shape the
 # encoder (the flow-shaped encoder was jittery and the newest tasks weak, experiments/2026-11-26_newest_task_plasticity)
 latent_pred_encoder_grad: true
+# false: a replayed member's latent (its seed's fresh latent + offset) carries no gradient into the encoder, so the
+# encoder learns old tasks only from the raw seeds with their own actions, as with oracle_grad; true: the seed frame is
+# also trained toward its members' actions (every *_grad mode until 2026-12-10)
+member_encoder_grad: true
 # encoder shaping by a separate regression head (the latent_pred_head=regression loss of run lpv01): weight of the loss
 # predicting F(x) as F(s) + head(F(s), proprio, chunk, dt) for a second partner x 1..latent_shape_max_dt steps later,
 # relative to the variance of F(x) (EMA target; latent_pred_train_crop applies); 0: off
