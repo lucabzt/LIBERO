@@ -300,8 +300,10 @@ def main(hydra_cfg):
                     os.path.join(cfg.experiment_dir, f"task{n_tasks_done - 1}_model.pth")
                 )[0]
             )
-        for i in range(n_tasks_done):
-            algo.end_task(datasets[i], i, benchmark)
+        # all tasks trained (only the final evaluation is missing): no replay state needed
+        if n_tasks_done < n_tasks_run:
+            for i in range(n_tasks_done):
+                algo.end_task(datasets[i], i, benchmark)
 
     print(f"[info] start lifelong learning with algo {cfg.lifelong.algo}")
     GFLOPs, MParams = compute_flops(algo, datasets[0], cfg)
@@ -423,6 +425,12 @@ def main(hydra_cfg):
             # all tasks trained (also when resuming a run whose final evaluation was interrupted:
             # the last checkpoint is loaded above)
             i = n_tasks_run - 1
+            # training is over: free the optimizer state, gradients and cached blocks before the rollouts (sl10p_oracle
+            # ran out of GPU memory at its final evaluation next to another run's training, 2026-12-12)
+            if getattr(algo, "optimizer", None) is not None:
+                algo.optimizer.state.clear()
+            algo.policy.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
             # LIBERO_HANG_DUMP_MIN=<min>: stack traces of all threads every <min> minutes (diagnosing hung evaluations)
             if os.environ.get("LIBERO_HANG_DUMP_MIN"):
                 faulthandler.dump_traceback_later(60 * float(os.environ["LIBERO_HANG_DUMP_MIN"]), repeat=True)
