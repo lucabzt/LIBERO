@@ -84,23 +84,24 @@ def temporal_seeds(demo, ts, n_seeds, stagger=False):
     return torch.tensor(seeds), assign
 
 
-def paired_seeds(demo, ts, n_seeds):
+def paired_seeds(demo, ts, n_seeds, per_demo=2):
     """
-    Two seeds per demo, half a demo apart, in n_seeds // 2 demos spread evenly over the dataset (all demos when the
-    budget allows): the i-th chosen demo gets seeds at relative positions r_i and r_i + 0.5 with r_i = (i + 0.5) / (2 D),
-    so across the demos the raw seeds cover every phase of the task evenly, and every covered demo holds a seed pair as
-    current-space supervision of the old task in both directions. Samples of a covered demo are assigned to the nearest
-    seed of their demo (at most about a quarter demo away); samples of the other demos get assign -1 (not replayed).
+    per_demo seeds per demo (two: a pair), 1 / per_demo of a demo apart, in n_seeds // per_demo demos spread evenly over
+    the dataset (all demos when the budget allows): the i-th chosen demo gets seeds at relative positions r_i + m / per_demo
+    (m < per_demo) with r_i = (i + 0.5) / (per_demo D), so across the demos the raw seeds cover every phase of the task
+    evenly, and every covered demo holds raw seed pairs as current-space supervision of the old task in both directions.
+    Samples of a covered demo are assigned to the nearest seed of their demo (at most about 1 / (2 per_demo) of a demo
+    away); samples of the other demos get assign -1 (not replayed).
     """
     n_demo = int(demo.max()) + 1
     lens = torch.bincount(demo, minlength=n_demo)
     starts = torch.cumsum(lens, 0) - lens
-    n_cover = max(1, min(n_demo, n_seeds // 2))
+    n_cover = max(1, min(n_demo, n_seeds // per_demo))
     chosen = torch.linspace(0, n_demo - 1, n_cover).round().long().unique()
     seeds, assign = [], torch.full_like(demo, -1)
     for i, k in enumerate(chosen.tolist()):
-        r = (i + 0.5) / (2 * len(chosen))
-        frames = ((torch.tensor([r, r + 0.5]) * (int(lens[k]) - 1)).round().long()).unique()
+        r = (i + 0.5) / (per_demo * len(chosen))
+        frames = ((torch.tensor([r + m / per_demo for m in range(per_demo)]) * (int(lens[k]) - 1)).round().long()).unique()
         first = len(seeds)
         seeds += (int(starts[k]) + frames).tolist()
         t = torch.arange(int(lens[k]))
@@ -621,7 +622,7 @@ class SeedDriftER(ER):
                 seeds, assign = trajectory_seeds(demo, ts, k, self.cfg.lifelong.get("seed_spacing", 32))
                 seeds, assign = seeds.to(X.device), assign.to(X.device)
             elif self.cfg.lifelong.seed_selection == "paired":
-                seeds, assign = paired_seeds(demo, ts, k)
+                seeds, assign = paired_seeds(demo, ts, k, self.cfg.lifelong.get("seed_per_demo", 2))
                 print(f"[info] SeedDriftER: paired seeds: {len(seeds)} seeds in {int((torch.bincount(demo[seeds]) > 0).sum())} "
                       f"of {int(demo.max()) + 1} demos, {int((assign >= 0).float().mean() * 100)}% of the samples covered")
                 seeds, assign = seeds.to(X.device), assign.to(X.device)
