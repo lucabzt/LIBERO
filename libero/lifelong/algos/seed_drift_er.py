@@ -665,9 +665,25 @@ class SeedDriftER(ER):
                 same = demo.to(X.device)[seeds[assign]] == demo.to(X.device)
                 print(f"[info] SeedDriftER: {int(same.float().mean() * 100)}% of the samples with a seed of their own "
                       f"demo (AR replay), the rest with the nearest seed in latent space")
+            near = None
+            reach = self.cfg.lifelong.get("near_seed_reach", None)
+            if reach is not None:
+                # frames close to a raw seed in latent space replay that seed's fresh latent (+ noise), whatever their
+                # demo (experiments/2026-12-13_spatial_ar_forgetting: there the AR chain is far worse than the seed)
+                d, nearest = torch.cdist(X, X[seeds]).min(1)
+                not_seed = torch.ones(len(X), dtype=torch.bool, device=X.device)
+                not_seed[seeds] = False
+                near = not_seed & (d < reach * d[not_seed].median())
+                newly = near & (assign < 0)
+                assign = torch.where(near, nearest, assign)
+                print(f"[info] SeedDriftER: near-seed replay: {int(near.sum())} samples within {reach} x the median seed "
+                      f"distance ({int(newly.sum())} of them newly covered), the seed's latent + "
+                      f"{self.cfg.lifelong.get('near_seed_offsets', 'noise')}")
             ts = ts.to(X.device)
             dt = (ts - ts[seeds][assign]).float() / 50.0
             entry = {"cond": cond, "actions": acts, "seeds": seeds, "assign": assign, "dt": dt}
+            if near is not None:
+                entry["near"] = near
             os.makedirs(os.path.dirname(path), exist_ok=True)
             torch.save(entry, path)
             print(f"[info] SeedDriftER: task {task_id}: {X.shape[0]} samples stored as latents, "
@@ -867,7 +883,11 @@ class SeedDriftER(ER):
         self.lat_actions, self.lat_task, self.lat_seed = torch.cat(acts), torch.cat(task_of), torch.cat(seed_of)
         self.lat_dt = torch.cat([e["dt"][self._nonseed(e)] for e in self.store])
         self.lat_sample = torch.cat(sample_of)  # index of every replayed latent in its task's dataset
-        self.lat_same = self._members_of_own_demo()
+        # lifelong.near_seed_reach: members close to their seed in latent space get the seed's latent (+ noise), no AR
+        self.lat_near = torch.cat([e["near"][self._nonseed(e)] if "near" in e else
+                                   torch.zeros(int(self._nonseed(e).sum()), dtype=torch.bool, device=dev)
+                                   for e in self.store])
+        self.lat_same = self._members_of_own_demo() & ~self.lat_near
         self.seed_task, self.seed_stale = torch.cat(self.seed_task), torch.cat(self.seed_stale)
         self.seed_var = self.seed_stale.var(0).mean().clamp(min=1e-8)  # scale of the seed distillation loss
         self.lat_gen = torch.Generator(device=dev).manual_seed(self.cfg.seed + task)
@@ -1703,11 +1723,15 @@ class SeedDriftER(ER):
                         z, _ = self._ar_chain(z0[same], self.seed_g[self.lat_seed[mem[same]]], x_g[same], self.old_prop,
                                               self.old_steps, code=self.old_code, to_last_step=False)
                         off[same] = z - z0[same]
-                    if not same.all():
+                    near = self.lat_near[mem]
+                    if near.any() and self.cfg.lifelong.get("near_seed_offsets", "noise") == "noise":
+                        off[near] = self._step_offsets("noise_grad", mem[near])  # "seed": offset 0
+                    far = ~same & ~near
+                    if far.any():
                         if self.cfg.lifelong.get("cross_demo_offsets", "noise") == "gen":
-                            off[~same] = self._generate(mem[~same])[0]
+                            off[far] = self._generate(mem[far])[0]
                         else:
-                            off[~same] = self._step_offsets("noise_grad", mem[~same])
+                            off[far] = self._step_offsets("noise_grad", mem[far])
                 else:
                     c = self._flow_cond(seed_img.detach(), cond[n_cur:, R:R + P][valid].detach(),
                                         self.lat_low[mem][:, :P], self.lat_path[mem], self.lat_dsteps[mem])

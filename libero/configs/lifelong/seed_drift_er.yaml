@@ -70,6 +70,12 @@ gen_input: old
 # for the AR chain): noise (random direction of the stored offset's norm) | gen (the shared old-space generator; needs
 # generator=cond, gen_shared=true, fitted at every task end next to the AR head)
 cross_demo_offsets: noise
+# frames whose stored latent is within near_seed_reach x the median nearest-seed distance of a raw seed (any demo, decided
+# at the task end) replay that seed's fresh latent + near_seed_offsets (noise: a random direction of their stored offset's
+# norm | seed: offset 0) instead of an AR chain; also covers such frames of seedless demos. null: off
+# (experiments/2026-12-13_spatial_ar_forgetting near-seed calibration: noise beats AR up to 0.75, the seed alone up to 1.0)
+near_seed_reach: null
+near_seed_offsets: noise
 # gen_pca=0 with gen_shared: no PCA bases, offsets standardized with the first task's statistics (small latents)
 # for analysis: at the start of every task save gen_save_samples generated replay samples per past task
 # (generated / true offsets, replayed / true current latents) to seed_drift/generated_task<t>.pt (0: off)
