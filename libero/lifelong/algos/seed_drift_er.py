@@ -1723,10 +1723,11 @@ class SeedDriftER(ER):
                         z, _ = self._ar_chain(z0[same], self.seed_g[self.lat_seed[mem[same]]], x_g[same], self.old_prop,
                                               self.old_steps, code=self.old_code, to_last_step=False)
                         off[same] = z - z0[same]
-                    near = self.lat_near[mem]
-                    if near.any() and self.cfg.lifelong.get("near_seed_offsets", "noise") == "noise":
-                        off[near] = self._step_offsets("noise_grad", mem[near])  # "seed": offset 0
-                    far = ~same & ~near
+                    # not "near": observe's shaping partner batch has that name
+                    near_seed = self.lat_near[mem]
+                    if near_seed.any() and self.cfg.lifelong.get("near_seed_offsets", "noise") == "noise":
+                        off[near_seed] = self._step_offsets("noise_grad", mem[near_seed])  # "seed": offset 0
+                    far = ~same & ~near_seed
                     if far.any():
                         if self.cfg.lifelong.get("cross_demo_offsets", "noise") == "gen":
                             off[far] = self._generate(mem[far])[0]
