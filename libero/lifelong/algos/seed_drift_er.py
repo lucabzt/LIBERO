@@ -818,6 +818,9 @@ class SeedDriftER(ER):
                 "paired seeds or seed_assign=demo)"
             assert lc.get("seed_assign", None) != "hybrid" or self._ar_len() > 0, \
                 "[error] seed_assign=hybrid replays own-demo members with the AR chain only (latent_pred_ar_len > 0)"
+        assert lc.get("cross_demo_offsets", "noise") != "gen" or (lc.get("generator", "none") == "cond"
+                                                                  and lc.get("gen_shared", False)), \
+            "[error] cross_demo_offsets=gen samples from the shared generator (generator=cond, gen_shared=true)"
         seed_ds = Indexed(seed_all)
         if self._ar_len() > 0:
             self._setup_ar_tables()
@@ -1699,7 +1702,10 @@ class SeedDriftER(ER):
                                               self.old_steps, code=self.old_code, to_last_step=False)
                         off[same] = z - z0[same]
                     if not same.all():
-                        off[~same] = self._step_offsets("noise_grad", mem[~same])
+                        if self.cfg.lifelong.get("cross_demo_offsets", "noise") == "gen":
+                            off[~same] = self._generate(mem[~same])[0]
+                        else:
+                            off[~same] = self._step_offsets("noise_grad", mem[~same])
                 else:
                     c = self._flow_cond(seed_img.detach(), cond[n_cur:, R:R + P][valid].detach(),
                                         self.lat_low[mem][:, :P], self.lat_path[mem], self.lat_dsteps[mem])
