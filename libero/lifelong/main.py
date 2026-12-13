@@ -45,7 +45,7 @@ from libero.lifelong.utils import (
 
 
 # algorithms whose state after a task is fully given by the policy checkpoint and end_task
-RESUMABLE_ALGOS = ["Sequential", "SingleTask", "ER", "RandER", "AnchorER", "HybridER", "SeedDriftER"]
+RESUMABLE_ALGOS = ["Sequential", "SingleTask", "ER", "RandER", "AnchorER", "HybridER", "SeedDriftER", "PerTaskEncoderER"]
 
 
 def save_report(experiment_dir, generic=True):
@@ -300,8 +300,14 @@ def main(hydra_cfg):
                     os.path.join(cfg.experiment_dir, f"task{n_tasks_done - 1}_model.pth")
                 )[0]
             )
+        restore_task = getattr(algo, "restore_task", None)
+        if restore_task is not None:
+            # state saved at the end of every task (PerTaskEncoderER: per-task encoders, needed also by
+            # the final evaluation, and latents that must not be re-encoded with the last checkpoint)
+            for i in range(n_tasks_done):
+                restore_task(datasets[i], i, benchmark)
         # all tasks trained (only the final evaluation is missing): no replay state needed
-        if n_tasks_done < n_tasks_run:
+        elif n_tasks_done < n_tasks_run:
             for i in range(n_tasks_done):
                 algo.end_task(datasets[i], i, benchmark)
 

@@ -109,7 +109,23 @@ def evaluate_one_task_success(
                 time.sleep(30)
 
 
+def eval_context(algo, task_id):
+    """Algorithms with per-task weights for evaluation (PerTaskEncoderER: the task's own obs encoder)
+    swap them in for the evaluation of task_id and restore the live weights afterwards."""
+    hook = getattr(algo, "task_encoder", None)
+    return hook(task_id) if hook is not None else contextlib.nullcontext()
+
+
 def evaluate_one_task_success_once(
+    cfg, algo, task, task_emb, task_id, sim_states=None, task_str=""
+):
+    with eval_context(algo, task_id):
+        return _evaluate_one_task_success_once(
+            cfg, algo, task, task_emb, task_id, sim_states=sim_states, task_str=task_str
+        )
+
+
+def _evaluate_one_task_success_once(
     cfg, algo, task, task_emb, task_id, sim_states=None, task_str=""
 ):
     """
@@ -271,12 +287,13 @@ def evaluate_loss(cfg, algo, benchmark, datasets):
             shuffle=False,
         )
         test_loss = 0
-        for data in dataloader:
-            data = TensorUtils.map_tensor(
-                data, lambda x: safe_device(x, device=cfg.device)
-            )
-            loss = algo.policy.compute_loss(data)
-            test_loss += loss.item()
+        with eval_context(algo, i):
+            for data in dataloader:
+                data = TensorUtils.map_tensor(
+                    data, lambda x: safe_device(x, device=cfg.device)
+                )
+                loss = algo.policy.compute_loss(data)
+                test_loss += loss.item()
         test_loss /= len(dataloader)
         losses.append(test_loss)
     return np.array(losses)

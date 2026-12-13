@@ -1,0 +1,17 @@
+# PerTaskEncoderER (algos/per_task_encoder_er.py): one obs encoder snapshot per task (task-aware
+# evaluation with the task's own encoder), one shared diffusion head, latent replay of the stored
+# global conditions (encoded with the task's own frozen snapshot, never stale) for the head.
+algo: PerTaskEncoderER
+# stored latents per current-task sample in every training batch (1.0: B raw + B latents)
+replay_ratio: 1.0
+# fraction of every task's training transitions stored as latents (1.0: the supervisor's method;
+# smaller: equal-storage variants, uniformly chosen per task)
+latent_fraction: 1.0
+# previous: the live encoder continues from F_{t-1} (default); initial: re-initialized every task (ablation)
+encoder_init: previous
+# smoke test: assert the encoder swap round trip, the stored latents reproduced by F_j, and no
+# encoder gradient from the latent part of the loss
+check_swap: false
+# unused (RandER fields read by inherited code)
+latent_replay: true
+buffer_fraction: 1.0

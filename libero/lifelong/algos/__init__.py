@@ -9,3 +9,4 @@ from libero.lifelong.algos.packnet import PackNet
 from libero.lifelong.algos.single_task import SingleTask
 from libero.lifelong.algos.hybrid_er import HybridER
 from libero.lifelong.algos.seed_drift_er import SeedDriftER
+from libero.lifelong.algos.per_task_encoder_er import PerTaskEncoderER
