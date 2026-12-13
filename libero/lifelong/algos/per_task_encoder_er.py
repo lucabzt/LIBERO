@@ -273,8 +273,10 @@ class PerTaskEncoderER(RandER):
         perturbation of the live weights to show the swap matters)."""
         ds = self.datasets[j]
         d = torch.load(os.path.join(self.experiment_dir, f"task{j}_latents.pt"), map_location="cpu")
-        idx = d["indices"][:64].tolist()
-        data = next(iter(DataLoader(Subset(ds, idx), batch_size=64, shuffle=False, num_workers=0)))
+        # the first batch of the encoding pass (same batch size 128: TF32 convolutions on Ampere differ by ~1e-3
+        # between batch sizes, smoke test 2026-12-13)
+        idx = d["indices"][:128].tolist()
+        data = next(iter(DataLoader(Subset(ds, idx), batch_size=128, shuffle=False, num_workers=0)))
         data = self.map_tensor_to_device(data)
         live = self._encoder_state()
         # perturb the live encoder (stands in for F_t after training on task t)
@@ -289,12 +291,13 @@ class PerTaskEncoderER(RandER):
         finally:
             self.policy.train(was_training)
             self._load_encoder(live)
-        stored = d["cond"][:64]
+        stored = d["cond"][:128]
         err_swap = (swapped - stored).abs().max().item()
         err_pert = (perturbed - stored).abs().max().item()
+        scale = stored.abs().max().item()
         print(f"[check] task {j} latents: max |F_j(x) - stored| {err_swap:.2e}, "
-              f"perturbed live encoder {err_pert:.2e}")
-        assert err_swap < 1e-4 < err_pert, "[error] stored latents not reproduced by F_j"
+              f"perturbed live encoder {err_pert:.2e}, max |stored| {scale:.2e}")
+        assert err_swap < 1e-3 * scale and err_swap < 1e-2 * err_pert, "[error] stored latents not reproduced by F_j"
 
     def _check_no_encoder_leak(self):
         """The latent part of the loss sends no gradient into the encoder."""
