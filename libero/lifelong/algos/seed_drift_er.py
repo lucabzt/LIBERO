@@ -925,8 +925,10 @@ class SeedDriftER(ER):
             demo = demo_and_time(ds)[0].to(dev)
             same.append(demo[ns] == demo[e["seeds"][e["assign"][ns]]])
         same = torch.cat(same)
+        rest = ("offsets from the shared generator" if self.cfg.lifelong.get("cross_demo_offsets", "noise") == "gen"
+                else "noise")
         print(f"[info] SeedDriftER hybrid replay: {int(same.sum())} of {len(same)} replayed latents from a seed of their "
-              f"own demo (AR), the rest noise around the nearest seed in latent space")
+              f"own demo (AR), the rest {rest} around the nearest seed in latent space")
         return same
 
     @staticmethod
