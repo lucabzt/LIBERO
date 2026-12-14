@@ -76,7 +76,7 @@ class World(nn.Module):
         if noisy is not None:
             vis = vis + self.noisy(noisy.view(b, self.n, -1)) + self.time(time)[:, None]
         # Fixed zero-padded groups, each carries duration, direction and integrated command.
-        # Padding is deterministic. No future commands, task identity, or target robot state.
+        # Padding is deterministic. Each token includes the supplied target proprioception.
         chunks = a.reshape(b, P//8, -1)
         motion = self.motion(torch.cat([chunks, total[:, None].expand(-1, P//8, -1)], -1))
         h = self.blocks(torch.cat([vis, motion], 1) + self.pos.to(vis.dtype))[:, :self.n]
