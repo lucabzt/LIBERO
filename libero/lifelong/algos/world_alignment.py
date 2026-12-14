@@ -30,7 +30,11 @@ class Readout:
         assert torch.all(task[1:] >= task[:-1])
         out = []
         for t, part in enumerate(z.split(torch.bincount(task).tolist())):
-            out.append((part.reshape(-1,2,2,self.d)@self.w[t]+self.b[t]).flatten(1))
+            # One matrix per camera. Broadcasting matmul across observations can
+            # materialize gigabytes of repeated 512 x 512 weights on CUDA.
+            views = part.reshape(-1, 2, 2, self.d).transpose(0, 1)
+            mapped = torch.bmm(views.flatten(1, 2), self.w[t]) + self.b[t]
+            out.append(mapped.view_as(views).transpose(0, 1).flatten(1))
         return torch.cat(out)
 
 
