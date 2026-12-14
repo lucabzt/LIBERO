@@ -37,7 +37,7 @@ def setup(algo):
     assert not lc.latent_pred_weight and algo._prop_dim() == 18
     algo._setup_ar_tables()
     algo.world_source = algo.world_readout = None
-    if not lc.get('world_align_every', 0):
+    if not lc.get('world_align_every', 0) and not lc.get('world_continuous'):
         algo.world_opt = torch.optim.AdamW(algo.world.parameters(), lr=lc.world_adapt_lr, fused=True)
     for e in algo.store:
         x = algo._nonseed(e).nonzero().flatten()
@@ -108,13 +108,24 @@ def finish(algo, task_id, dataset, demo_and_time):
         raise ValueError("world_grad currently supports sequential policy training only")
     device = algo.cfg.device
     r = algo._image_dim()
-    if task_id == 0:
+    if task_id == 0 and not hasattr(algo, 'world'):
         algo.world = World(r, kind=lc.world_kind).to(device).eval()
     file = Path(algo.experiment_dir)/'seed_drift'/f'world_task{task_id}.pt'
+    if lc.get('world_continuous') and getattr(algo, 'continuous', None) is not None:
+        run = algo.continuous
+        assert run.updates == run.steps
+        print(f'[world] task {task_id} completed {run.updates} continuous updates, no end fit')
+        algo.continuous = algo.world_current_steps = None
+        torch.save(algo.world.state_dict(), file.with_suffix('.tmp'))
+        file.with_suffix('.tmp').replace(file)
+        validate(algo, task_id, demo_and_time, {})
+        return
     if file.exists():
         algo.world.load_state_dict(torch.load(file, map_location=device, weights_only=True))
         print(f'[world] restored {file}')
         return
+    if lc.get('world_continuous'):
+        raise FileNotFoundError(f'Missing continuous generator checkpoint {file}')
     algo._setup_ar_tables()
     training = algo.policy.training
     algo.policy.eval()
@@ -201,3 +212,140 @@ def validate(algo, stage, demo_and_time, refs):
                 pred = torch.stack([generate(model, batch) for _ in range(4)])
                 err = (pred.mean(0)-y).square().mean()/var
                 print(f'[world-ref] stage={stage} task={j} model={label} mean4={err.item():.4f}')
+
+
+def begin(algo):
+    """Run after the old replay index has been built and before the first policy step."""
+    lc = algo.cfg.lifelong
+    assert lc.world_continuous in ('static', 'dynamic') and lc.world_kind == 'energy'
+    assert lc.world_self and not lc.world_align_every and not lc.latent_pred_weight
+    assert not lc.member_encoder_grad and not algo.cfg.get('pretrain_n_tasks', 0)
+    if algo.current_task == 0:
+        algo.world = World(algo._image_dim(), kind='energy').to(algo.cfg.device).eval()
+    algo.continuous = Continuous(algo)
+
+
+class Continuous:
+    """One generator step after each policy step. All additional state is task-local."""
+    @torch.no_grad()
+    def __init__(self, algo):
+        import math
+        cfg = algo.cfg
+        self.mode = cfg.lifelong.world_continuous
+        self.updates = 0
+        self.steps = cfg.train.n_epochs * math.ceil(len(algo.world_current_steps) / cfg.train.batch_size)
+        lr = cfg.lifelong.world_continuous_lr
+        self.opt = torch.optim.AdamW(algo.world.parameters(), lr=lr, fused=True)
+        self.schedule = torch.optim.lr_scheduler.CosineAnnealingLR(self.opt, self.steps, eta_min=lr*.1)
+        self.r = algo._image_dim()
+        print(f'[continuous] {self.mode} task={algo.current_task} steps={self.steps} lr={lr}')
+        if not algo.current_task:
+            return
+
+        self.rng = torch.Generator(device=cfg.device).manual_seed(16001+cfg.seed*1000+algo.current_task)
+        # Keep the noise identical per member for A and B, independent of policy sampling.
+        width = algo.world.amplitude[-1].out_features
+        self.noise = torch.randn(len(algo.lat_seed), width, device=cfg.device, generator=self.rng)
+        self.start = algo.seed_g[algo.lat_seed]
+        self.end = algo.old_base[algo.lat_task]+algo.lat_sample
+        ix = torch.arange(len(algo.seed_g), device=cfg.device)
+        self.valid = ix[(algo.seed_g-algo.seed_g[ix ^ 1]).abs() <= P]
+        assert len(self.valid) and len(self.end)
+        # Only the retained raw seed observations may be encoded again.
+        self.raw = {k: torch.cat([b['obs'][k] for b in algo.seed_batches])
+                    for k in algo.policy.rgb_keys+algo.policy.low_dim_keys}
+        self.emb = torch.cat([b['task_emb'] for b in algo.seed_batches])
+        algo.world.eval()
+        if self.mode == 'static':
+            training = algo.policy.training
+            algo.policy.eval()
+            seeds = torch.cat([algo.policy.encode_latents(b)[0][:, :self.r] for b in algo.seed_batches])
+            algo.policy.train(training)
+            self.fixed = torch.empty(len(self.end), self.r, device=cfg.device)
+            with torch.autocast('cuda', torch.bfloat16):
+                for m in torch.arange(len(self.end), device=cfg.device).split(128):
+                    batch = inputs(algo, seeds[algo.lat_seed[m]], self.start[m], self.end[m])
+                    self.fixed[m] = algo.world.offset(*batch, self.noise[m])
+            extra = self.fixed.numel()*self.fixed.element_size()
+        else:
+            self.teacher = deepcopy(algo.world).eval().requires_grad_(False)
+            extra = sum(p.numel()*p.element_size() for p in self.teacher.parameters())
+        algo.replay_cost.update(continuous_noise_bytes=self.noise.numel()*self.noise.element_size(),
+                                continuous_target_bytes=extra)
+        print(f'[continuous] {len(self.valid)} directed real pairs, {len(self.end)} members, '
+              f'target state {extra/1e6:.2f} MB, noise {self.noise.numel()*4/1e6:.2f} MB')
+
+    @torch.no_grad()
+    def examples(self, algo, data, partner):
+        """Center-crop both endpoints through the just-updated encoder, without gradients."""
+        p = algo.policy
+        dev = algo.cfg.device
+        a = partner['index'].to(dev)
+        x = a+partner['dt'].to(dev)
+        n = len(a)
+        k = max(1, n//2)
+        obs = {key: [data['obs'][key].to(dev), partner['obs'][key].to(dev)]
+               for key in p.rgb_keys+p.low_dim_keys}
+        task = data['task_emb'].to(dev)
+        emb = [task, task]
+        if algo.current_task:
+            def sample(size):
+                return torch.randint(size, (k,), device=dev, generator=self.rng)
+            i = self.valid[sample(len(self.valid))]
+            m = sample(len(self.end))
+            idx = torch.cat([i, i ^ 1, algo.lat_seed[m]])
+            for key, frames in obs.items():
+                frames.append(self.raw[key][idx])
+            emb.append(self.emb[idx])
+        training = p.training
+        p.eval()
+        try:
+            u = p._dp_obs({key: torch.cat(frames)[:, :p.n_obs_steps] for key, frames in obs.items()},
+                          torch.cat(emb))
+            z = p.dp.obs_encoder(p.dp.normalizer.normalize(u)).float()
+        finally:
+            p.train(training)
+        r = self.r
+        current = (z[:n,:r], *path(algo.world_current_steps, a, x), z[n:2*n,r:r+18], z[n:2*n,:r])
+        if not algo.current_task:
+            return current, None
+        src, dst, seed = z[2*n:,:r].split(k)
+        real = (*inputs(algo, src, algo.seed_g[i], algo.seed_g[i ^ 1]), dst)
+        synthetic = inputs(algo, seed, self.start[m], self.end[m])
+        return current, (real, synthetic, m)
+
+    @torch.no_grad()
+    def target(self, batch, m):
+        if self.mode == 'static':
+            return self.fixed[m]
+        return self.teacher.offset(*batch, self.noise[m])
+
+    def step(self, algo, data, partner):
+        current, previous = self.examples(algo, data, partner)
+        self.opt.zero_grad(set_to_none=True)
+        model = algo.world
+        model.train()
+        with torch.autocast('cuda', torch.bfloat16):
+            if previous is None:
+                loss = model.loss(*current)
+            else:
+                real, batch, m = previous
+                # Mix the two real groups in one forward pass. Use per-example
+                # scores to preserve their weights on the short final batch.
+                merged = [torch.cat(v) for v in zip(current, real)]
+                scores = model.loss(*merged, reduce=False)
+                n = len(current[0])
+                target = self.target(batch, m)
+                pred = model.offset(*batch, self.noise[m])
+                scale = model.scale(batch[0], batch[2]).clamp(min=.001)
+                distill = ((pred-target)/scale).square().mean()
+                loss = .5*scores[:n].mean()+.25*scores[n:].mean()+.25*distill
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+        self.opt.step()
+        self.schedule.step()
+        model.eval()
+        self.updates += 1
+        if self.updates in (1, self.steps) or self.updates % 1000 == 0:
+            detail = f' distill={distill.item():.5g}' if previous is not None else ''
+            print(f'[continuous] step={self.updates}/{self.steps} loss={loss.item():.5f}{detail}')

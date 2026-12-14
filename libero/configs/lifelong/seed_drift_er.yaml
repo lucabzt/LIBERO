@@ -194,3 +194,5 @@ world_adapt_lr: 0.000015
 # Positive values freeze the generator within each task and refresh a full camera readout every N steps.
 # Self-replay uses the readout on the old generator's outputs, then discards it after distillation.
 world_align_every: 0
+world_continuous: null  # static or dynamic offsets, one update per policy batch
+world_continuous_lr: 0.0001

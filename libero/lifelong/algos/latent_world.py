@@ -60,7 +60,7 @@ class World(nn.Module):
             self.time = nn.Sequential(nn.Linear(1, d), nn.SiLU(), nn.Linear(d, d))
             self.local = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, r//self.n))
 
-    def forward(self, z, actions, dt, prop, noisy=None, time=None):
+    def forward(self, z, actions, dt, prop, noisy=None, time=None, draw_noise=None):
         b = len(z)
         a = actions * self.gain
         sign = dt.sign().float()[:, None]
@@ -83,6 +83,9 @@ class World(nn.Module):
         if self.kind == "energy":
             mu = self.head[:2](h.flatten(1)).float()
             amplitude = F.softplus(self.amplitude(h.flatten(1)).float())
+            if draw_noise is not None:
+                # Couple student and teacher without changing the energy-score draws.
+                return self.head[2:](mu + amplitude*draw_noise).float()
             def draw():
                 return self.head[2:](mu + amplitude*torch.randn_like(mu)).float()
             if self.training:
@@ -100,7 +103,13 @@ class World(nn.Module):
         size = (dt.abs().float()/22).clamp(max=1).sqrt()
         return rms.expand(-1, -1, z.shape[1]//2).reshape_as(z) * (.55*size[:, None])
 
-    def loss(self, z, actions, dt, prop, target):
+    def offset(self, z, actions, dt, prop, noise):
+        """One differentiable sample in the encoder's units, with prescribed noise."""
+        assert self.kind == "energy"
+        seed = F.normalize(z.view(len(z), 2, -1), dim=-1).flatten(1)*(self.r//2)**.5
+        return self.scale(z, dt)*self(seed, actions, dt, prop, draw_noise=noise)
+
+    def loss(self, z, actions, dt, prop, target, reduce=True):
         scale = self.scale(z, dt)
         seed = F.normalize(z.view(len(z), 2, -1), dim=-1).flatten(1)*(self.r//2)**.5
         delta = (target - z)/scale.clamp(min=.001)
@@ -113,7 +122,8 @@ class World(nn.Module):
             a, b = self(seed, actions, dt, prop)
             def distance(v):
                 return (v.square().mean(1)+1e-8).sqrt()
-            return .5*(distance(a-delta)+distance(b-delta)-distance(a-b)).mean()
+            scores = .5*(distance(a-delta)+distance(b-delta)-distance(a-b))
+            return scores.mean() if reduce else scores
         return F.mse_loss(self(seed, actions, dt, prop), delta)
 
     @torch.no_grad()

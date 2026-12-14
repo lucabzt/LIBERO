@@ -666,6 +666,10 @@ class SeedDriftER(ER):
         return self.R
 
     def learn_one_task(self, dataset, task_id, benchmark, result_summary):
+        if self.cfg.lifelong.get("world_continuous"):
+            assert self.cfg.lifelong.drift_compensation == "world_grad"
+            self.world_current_steps = step_actions(dataset).to(self.cfg.device)
+            dataset = WithPartner(dataset, 64, signed=True)
         if self._ar_len() > 0:
             # proprio of every frame and the action of every step, for the intermediate frames of the chains
             R, P = self._image_dim(), self._prop_dim()
@@ -924,6 +928,8 @@ class SeedDriftER(ER):
                 self.optimizer.add_param_group({"params": self._get_idm_head().parameters()})
         self.seed_loader = None
         if self.current_task <= 0:
+            if self.cfg.lifelong.get("world_continuous"):
+                world_replay.begin(self)
             return
         assert len(self.store) == len(self.datasets) == task, "[error] SeedDriftER store out of sync"
         dev = self.cfg.device
@@ -1045,6 +1051,8 @@ class SeedDriftER(ER):
             print(f"[info] SeedDriftER generator storage: {gen_b / 1e6:.1f} MB generators + {side} B/sample "
                   f"side info, total {self.replay_cost['buffer_bytes_generator'] / 1e6:.1f} MB")
         self._print_storage_fp16(n_seed, n_lat)
+        if lc.get("world_continuous"):
+            world_replay.begin(self)
         n_save = self.cfg.lifelong.get("gen_save_samples", 0)
         if n_save > 0 and (self.generators or self.shared_gen is not None):
             self._save_generated_samples(task, n_save)
@@ -1990,6 +1998,14 @@ class SeedDriftER(ER):
         return logged_loss.item()
 
     def observe(self, data):
+        if self.cfg.lifelong.get("world_continuous"):
+            partner = data.pop("partner")
+            logged = self._observe_policy(data)
+            self.continuous.step(self, data, partner)
+            return logged
+        return self._observe_policy(data)
+
+    def _observe_policy(self, data):
         partner = data.pop("partner", None)
         near = data.pop("shape_partner", None)
         if self.seed_loader is None:
@@ -2049,7 +2065,8 @@ class SeedDriftER(ER):
                         lat_act = smooth_action_chunks(lat_act, keep)
                     low = torch.cat([p_gen, low[:, self._prop_dim():]], 1)
             elif mode == "world_grad":
-                world_replay.adapt(self)
+                if not self.cfg.lifelong.get("world_continuous"):
+                    world_replay.adapt(self)
                 off = world_replay.replay(self, seed_img.detach(), mem)
             elif mode == "pred_grad":
                 R = self._image_dim()
