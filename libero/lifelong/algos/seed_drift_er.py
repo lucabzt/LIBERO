@@ -1034,6 +1034,8 @@ class SeedDriftER(ER):
         if mode == "pred_grad":
             head = 2 * sum(p.numel() for p in self._get_latent_head().parameters())
             head += 2 * sum(c.numel() for c in self.code_tables)  # per-demo codes (lifelong.latent_pred_code_dim)
+            if self.bridge is not None:
+                head += 2 * sum(p.numel() for p in self.bridge.parameters())
             total = n_seed * lat16 + n_lat * side16 + head
         elif mode == "noise_grad":
             head, total = 0, n_seed * lat16 + n_lat * (side16 + 2)
