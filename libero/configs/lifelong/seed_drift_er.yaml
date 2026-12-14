@@ -76,6 +76,13 @@ cross_demo_offsets: noise
 # (experiments/2026-12-13_spatial_ar_forgetting near-seed calibration: noise beats AR up to 0.75, the seed alone up to 1.0)
 near_seed_reach: null
 near_seed_offsets: noise
+# drift_compensation=pred_grad, paired seeds, AR chain: members between the two seeds of their demo (at most bridge_side
+# steps from each) replay the interpolation of both seeds' current latents plus a correction from a transformer over the
+# actions / proprio of the steps to each seed (BridgeHead, fit at every task end for bridge_steps on the finished task,
+# with self-replay of the old ones); the rest keeps the AR chain (experiments/2026-12-13_spatial_ar_forgetting two_kin)
+bridge: false
+bridge_steps: 20000
+bridge_side: 128
 # gen_pca=0 with gen_shared: no PCA bases, offsets standardized with the first task's statistics (small latents)
 # for analysis: at the start of every task save gen_save_samples generated replay samples per past task
 # (generated / true offsets, replayed / true current latents) to seed_drift/generated_task<t>.pt (0: off)

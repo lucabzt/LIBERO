@@ -456,6 +456,55 @@ class BasisFlowHead(FlowOffsetHead):
         return (x * self.scale) @ self.V
 
 
+class BridgeHead(nn.Module):
+    """
+    lifelong.bridge: the latent of a frame x between two raw seeds e1 < e2 of its demo as the interpolation of the two
+    seed latents plus a correction (coordinates in the flow head's offset basis), from a transformer over the steps
+    e1 -> x and x -> e2 (action, proprio of the step's frame and of the next) queried by both seed latents, the frame's
+    proprio, its position tau and the gap. Offline (experiments/2026-12-13_spatial_ar_forgetting, two_kin_study.py) the
+    best replay after the encoder moved: 0.82 vs 1.00 for the interpolation alone, one-seed models ~1.0-1.1.
+    """
+
+    def __init__(self, R, P, A, k_max, side, d=192, layers=2, width=1024):
+        super().__init__()
+        self.side = side
+        self.tok = nn.Linear(A + 2 * P, d)
+        self.pos = nn.Parameter(torch.randn(2, side, d) * 0.02)
+        self.query = nn.Linear(2 * R + P + 2, d)
+        layer = nn.TransformerEncoderLayer(d, 4, 4 * d, batch_first=True, norm_first=True)
+        self.enc = nn.TransformerEncoder(layer, layers)
+        self.head = nn.Sequential(nn.Linear(2 * R + P + 2 + d, width), nn.SiLU(), nn.LayerNorm(width),
+                                  nn.Linear(width, width), nn.SiLU(), nn.LayerNorm(width), nn.Linear(width, k_max))
+        nn.init.zeros_(self.head[-1].weight)  # starts as the interpolation
+        nn.init.zeros_(self.head[-1].bias)
+        self.register_buffer("scale", torch.tensor(1.0))
+
+    def _side(self, prop, steps, a, b):
+        k = torch.arange(self.side, device=a.device)
+        dt = b - a
+        idx = torch.where(dt[:, None] > 0, a[:, None] + k, a[:, None] - 1 - k).clamp(0, len(prop) - 1)
+        nxt = torch.where(dt[:, None] > 0, idx + 1, idx).clamp(0, len(prop) - 1)
+        return torch.cat([steps[idx], prop[idx], prop[nxt]], 2), k[None] < dt.abs()[:, None]
+
+    def forward(self, z1, z2, prop, steps, e1, e2, x):
+        left, m_left = self._side(prop, steps, e1, x)
+        right, m_right = self._side(prop, steps, x, e2)
+        tokens = torch.cat([self.tok(left) + self.pos[0], self.tok(right) + self.pos[1]], 1)
+        ctx = torch.cat([z1, z2, prop[x], ((x - e1).float() / (e2 - e1).float())[:, None],
+                         (e2 - e1).float()[:, None] / self.side], 1)
+        pad = torch.cat([torch.zeros_like(m_left[:, :1]), ~m_left, ~m_right], 1)
+        h = self.enc(torch.cat([self.query(ctx)[:, None], tokens], 1), src_key_padding_mask=pad)
+        return self.head(torch.cat([ctx, h[:, 0]], 1)) * self.scale
+
+    def latent(self, z1, z2, prop, steps, e1, e2, x, V):
+        """The frame's latent: interpolation plus the correction in the first len(V) basis directions V."""
+        return lerp(z1, z2, e1, e2, x) + self(z1, z2, prop, steps, e1, e2, x)[:, :len(V)] @ V
+
+
+def lerp(z1, z2, e1, e2, x):
+    return z1 + ((x - e1).float() / (e2 - e1).float())[:, None] * (z2 - z1)
+
+
 class SeedDriftER(ER):
     """
     Latent replay with seeded drift compensation (no pretraining, the obs encoder keeps training).
@@ -517,6 +566,7 @@ class SeedDriftER(ER):
         self.n_steps = 0
         self.replay_cost = {}
         self.latent_head = None
+        self.bridge, self.bridge_k = None, 0  # lifelong.bridge: BridgeHead, basis directions it was fit on
         self.shape_head = None  # lifelong.latent_shape_weight
         self.idm_head = None  # lifelong.latent_shape_idm_weight
         # lifelong.latent_pred_code_dim: per finished task its demos' codes and every frame's demo; the current task's
@@ -706,6 +756,9 @@ class SeedDriftER(ER):
             if end_steps > 0 and not head_saved and task_id >= self.cfg.get("pretrain_n_tasks", 0):
                 self._fit_latent_head([task_id], end_steps, "end-of-task training")
             self._save_or_load_latent_head(task_id)
+            if self._bridge_on():
+                self._fit_bridge(task_id, dataset)
+                self._bridge_report(task_id)
         if self.cfg.lifelong.get("generator", "none") != "none":
             if self.cfg.lifelong.get("gen_shared", False):
                 self._fit_shared_generator(task_id)
@@ -837,6 +890,11 @@ class SeedDriftER(ER):
         assert lc.get("cross_demo_offsets", "noise") != "gen" or (lc.get("generator", "none") == "cond"
                                                                   and lc.get("gen_shared", False)), \
             "[error] cross_demo_offsets=gen samples from the shared generator (generator=cond, gen_shared=true)"
+        assert not self._bridge_on() or (lc.get("seed_selection", "kmeans") == "paired" and lc.drift_compensation == "pred_grad"
+                                         and lc.get("latent_pred_seed_pairs", False) and self._ar_len() > 0
+                                         and lc.get("latent_pred_basis_new", 0) > 0), \
+            "[error] bridge needs paired seeds (consecutive in the seed list), pred_grad with seed pairs, the AR chain " \
+            "(latent_pred_ar_len > 0) and the basis head (latent_pred_basis_new > 0)"
         seed_ds = Indexed(seed_all)
         if self._ar_len() > 0:
             self._setup_ar_tables()
@@ -1462,6 +1520,170 @@ class SeedDriftER(ER):
             else:
                 torch.save(self._get_shape_head().state_dict(), path)
 
+    def _bridge_on(self):
+        return self.cfg.lifelong.get("bridge", False)
+
+    def _get_bridge(self):
+        if self.bridge is None:
+            self.bridge = BridgeHead(self._image_dim(), self._prop_dim(), self.cfg.shape_meta.ac_dim,
+                                     len(self._get_latent_head().V), self.cfg.lifelong.get("bridge_side", 128)).to(self.cfg.device)
+        return self.bridge
+
+    def _bridge_brackets(self, j):
+        """
+        Replayed members of task j strictly between two consecutive seeds of their demo, at most bridge_side steps from
+        each: frames and the two seeds (indices into the task's seeds, the earlier first).
+        """
+        e, side = self.store[j], self._get_bridge().side
+        demo = demo_and_time(self.datasets[j])[0].to(self.cfg.device)
+        seeds = e["seeds"]
+        x = torch.nonzero(self._nonseed(e)).squeeze(1)
+        a = e["assign"][x]
+        b = (a + 2 * (x > seeds[a]).long() - 1).clamp(0, len(seeds) - 1)
+        lo, hi = torch.minimum(a, b), torch.maximum(a, b)
+        ok = (lo != hi) & (demo[seeds[b]] == demo[x]) & (x - seeds[lo] <= side) & (seeds[hi] - x <= side)
+        return x[ok], lo[ok], hi[ok]
+
+    @torch.no_grad()
+    def _bridge_old_targets(self, k_old):
+        """
+        Self-replay of the bridge on the bracketed members of all old tasks: its outputs before this fit, from the old
+        seeds encoded now (directions added since its last fit: 0). Returns seed indices (into seed_g), frames (global)
+        and targets.
+        """
+        R, bridge = self._image_dim(), self._get_bridge().eval()
+        was_training = self.policy.training
+        self.policy.eval()
+        cur = torch.cat([self.policy.encode_latents(d)[0].float()[:, :R] for d in self.seed_batches])
+        self.policy.train(was_training)
+        s1, s2, x, seed_base = [], [], [], 0
+        for j in range(len(self.store) - 1):
+            xj, lo, hi = self._bridge_brackets(j)
+            s1.append(lo + seed_base)
+            s2.append(hi + seed_base)
+            x.append(xj + self.old_base[j])
+            seed_base += len(self.store[j]["seeds"])
+        s1, s2, x = torch.cat(s1), torch.cat(s2), torch.cat(x)
+        y = torch.zeros(len(x), len(self.latent_head.V), device=x.device)
+        for i in range(0, len(x), 512):
+            sl = slice(i, i + 512)
+            y[sl, :k_old] = bridge(cur[s1[sl]], cur[s2[sl]], self.old_prop, self.old_steps, self.seed_g[s1[sl]],
+                                   self.seed_g[s2[sl]], x[sl])[:, :k_old]
+        return cur, s1, s2, x, y
+
+    def _fit_bridge(self, task_id, dataset):
+        """
+        lifelong.bridge: head-only training of the BridgeHead (own Adam, lr 3e-4, bridge_steps) on the finished task's
+        stored latents, brackets as the paired seeds lay them (1 / seed_per_demo of a demo apart +- 0.1, anywhere in the
+        demo), target the latent's offset from the interpolation in the flow head's basis; from the second task on half
+        of every batch is self-replay of the old tasks (_bridge_old_targets). Saved per task, reloaded on resume.
+        """
+        path = os.path.join(self.experiment_dir, "seed_drift", f"bridge_task{task_id}.pt")
+        bridge = self._get_bridge()
+        self._setup_ar_tables()
+        if os.path.exists(path):
+            saved = torch.load(path, map_location=self.cfg.device)
+            bridge.load_state_dict(saved["state"])
+            bridge.eval()
+            self.bridge_k = saved["k"]
+            print(f"[info] SeedDriftER bridge of task {task_id} loaded from {path}")
+            return
+        R, dev, side = self._image_dim(), self.cfg.device, bridge.side
+        k = int(self.latent_head.k)
+        V = self.latent_head.V[:k]
+        z_new = self.store[task_id]["cond"][:, :R].float()
+        base = self.old_base[task_id]
+        demo = demo_and_time(dataset)[0].to(dev)
+        length = torch.bincount(demo)
+        start = torch.cumsum(length, 0) - length
+        frac = 1 / self.cfg.lifelong.get("seed_per_demo", 2)
+        g = torch.Generator(device=dev).manual_seed(self.cfg.seed * 1000 + task_id)
+
+        def new_batch(n):
+            d = torch.randint(len(length), (2 * n,), device=dev, generator=g)
+            L = length[d]
+            gap = (L.float() * (frac - 0.1 + 0.2 * torch.rand(len(d), device=dev, generator=g))).long().clamp(min=2)
+            e1 = start[d] + (torch.rand(len(d), device=dev, generator=g) * (L - gap).float()).long()
+            e2 = e1 + gap
+            x = e1 + 1 + (torch.rand(len(d), device=dev, generator=g) * (gap - 1).float()).long()
+            ok = torch.nonzero((x - e1 <= side) & (e2 - x <= side)).squeeze(1)[:n]
+            e1, e2, x = e1[ok], e2[ok], x[ok]
+            z1, z2 = z_new[e1], z_new[e2]
+            return z1, z2, e1 + base, e2 + base, x + base, (z_new[x] - lerp(z1, z2, e1, e2, x)) @ V.T
+
+        old = self._bridge_old_targets(self.bridge_k) if task_id > 0 else None
+        if self.bridge_k == 0:
+            bridge.scale.fill_(new_batch(4096)[-1].std().item())
+        opt = torch.optim.Adam(bridge.parameters(), lr=3e-4)
+        steps, n = self.cfg.lifelong.get("bridge_steps", 20000), 256 if old is None else 128
+        total_new = total_old = 0.0
+        t0 = time.time()
+        bridge.train()
+        for step in range(steps):
+            z1, z2, e1, e2, x, y = new_batch(n)
+            m = len(x)
+            if old is not None:
+                cur, s1, s2, xo, yo = old
+                i = torch.randint(len(xo), (n,), device=dev, generator=g)
+                z1, z2 = torch.cat([z1, cur[s1[i]]]), torch.cat([z2, cur[s2[i]]])
+                e1, e2 = torch.cat([e1, self.seed_g[s1[i]]]), torch.cat([e2, self.seed_g[s2[i]]])
+                x, y = torch.cat([x, xo[i]]), torch.cat([y, yo[i, :k]])
+            err = ((bridge(z1, z2, self.old_prop, self.old_steps, e1, e2, x)[:, :k] - y) / bridge.scale).pow(2).mean(1)
+            loss_new, loss_old = err[:m].mean(), err[m:].mean() if old is not None else torch.zeros((), device=dev)
+            opt.zero_grad()
+            (0.5 * (loss_new + loss_old) if old is not None else loss_new).backward()
+            opt.step()
+            total_new, total_old = total_new + loss_new.item(), total_old + loss_old.item()
+            if (step + 1) % 2000 == 0:
+                print(f"[info] SeedDriftER bridge on task {task_id}: step {step + 1} / {steps}, loss new {total_new / 2000:.4f}"
+                      f", self-replay {total_old / 2000:.4f}, {time.time() - t0:.0f} s", flush=True)
+                total_new = total_old = 0.0
+        bridge.eval()
+        self.bridge_k = k
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        torch.save({"state": bridge.state_dict(), "k": k}, path)
+
+    @torch.no_grad()
+    def _bridge_report(self, task_id):
+        """
+        Diagnostic only (raw frames of non-seed members, not replayed): error of the nearest seed, the interpolation and
+        the bridge on the bracketed members of every task so far, through the encoder of now, relative to the members'
+        latent variance (as experiments/2026-12-13_spatial_ar_forgetting two_kin_study.py).
+        """
+        R, V = self._image_dim(), self.latent_head.V[:self.bridge_k]
+        bridge = self._get_bridge().eval()
+        parts = []
+        for j in range(task_id + 1):
+            x, lo, hi = self._bridge_brackets(j)
+            seeds = self.store[j]["seeds"]
+            frames, inv = torch.unique(torch.cat([x, seeds[lo], seeds[hi]]), return_inverse=True)
+            z = self._encode(Subset(self.datasets[j], frames.cpu().tolist()))[0][:, :R][inv]
+            z_x, z1, z2 = z.split(len(x))
+            b = self.old_base[j]
+            pred = torch.cat([bridge.latent(z1[i:i + 512], z2[i:i + 512], self.old_prop, self.old_steps, seeds[lo[i:i + 512]] + b,
+                                            seeds[hi[i:i + 512]] + b, x[i:i + 512] + b, V) for i in range(0, len(x), 512)])
+            var = (z_x - z_x.mean(0)).pow(2).sum(1).mean()
+            nearest = torch.where((x - seeds[lo] <= seeds[hi] - x)[:, None], z1, z2)
+            err = {name: ((p - z_x).pow(2).sum(1) / var).mean().item()
+                   for name, p in [("seed", nearest), ("lerp", lerp(z1, z2, seeds[lo], seeds[hi], x)), ("bridge", pred)]}
+            parts.append(f"task {j} age {task_id - j} ({len(x)}): " + " ".join(f"{k} {v:.3f}" for k, v in err.items()))
+        print("[info] SeedDriftER bridge, bracketed members through the encoder of now:\n  " + "\n  ".join(parts), flush=True)
+
+    @torch.no_grad()
+    def _bridge_offsets(self, data, n_cur, nb_obs, sel, s_i, n_i, z_s, x):
+        """
+        Replay of members between their seed s_i and its partner seed n_i (adjacent seeds of one demo; z_s the seed's
+        latent now; sel their rows in the seed batch): the bridge from both seeds encoded now, as offsets from z_s.
+        """
+        obs = self.policy._dp_batch({"obs": self.map_tensor_to_device(nb_obs), "task_emb": data["task_emb"][n_cur:],
+                                     "actions": data["actions"][n_cur:]})["obs"]
+        z_n = self.policy.dp.obs_encoder(self.policy.dp.normalizer.normalize(obs))[sel, :self._image_dim()]
+        first = (s_i < n_i)[:, None]
+        z1, z2 = torch.where(first, z_s, z_n), torch.where(first, z_n, z_s)
+        e1, e2 = self.seed_g[torch.minimum(s_i, n_i)], self.seed_g[torch.maximum(s_i, n_i)]
+        V = self.latent_head.V[:self.bridge_k]
+        return self.bridge.latent(z1, z2, self.old_prop, self.old_steps, e1, e2, x, V) - z_s
+
     def _shape_dt(self):
         """lifelong.latent_shape_weight > 0: steps up to the shaping partner (needs latent_pred_weight > 0); else 0."""
         if self.cfg.lifelong.get("latent_shape_weight", 0.0) <= 0:
@@ -1719,10 +1941,25 @@ class SeedDriftER(ER):
                     x_g = self.old_base[self.lat_task[mem]] + self.lat_sample[mem]
                     same = self.lat_same[mem]  # hybrid: members of another demo's seed get noise instead
                     off = torch.zeros_like(z0)
-                    if same.any():
-                        z, _ = self._ar_chain(z0[same], self.seed_g[self.lat_seed[mem[same]]], x_g[same], self.old_prop,
+                    chain = same
+                    if self._bridge_on() and nb_obs is not None and self.bridge_k > 0:
+                        # members between their seed and the partner seed of this step (paired: always the other
+                        # seed of the demo) get the bridge from both, the rest the AR chain
+                        s_i, n_i = sidx[valid], nb_index[valid]
+                        e1, e2 = self.seed_g[torch.minimum(s_i, n_i)], self.seed_g[torch.maximum(s_i, n_i)]
+                        side = self.bridge.side
+                        br = same & ((s_i - n_i).abs() == 1) & (x_g > e1) & (x_g < e2) & (x_g - e1 <= side) & (e2 - x_g <= side)
+                        if br.any():
+                            off[br] = self._bridge_offsets(data, n_cur, nb_obs, torch.nonzero(valid).squeeze(1)[br],
+                                                           s_i[br], n_i[br], z0[br], x_g[br])
+                        chain = same & ~br
+                        if self.n_steps == 1:
+                            print(f"[info] SeedDriftER: first step of the task, {int(br.sum())} of {len(br)} replayed "
+                                  f"members from the bridge, {int(chain.sum())} from the AR chain")
+                    if chain.any():
+                        z, _ = self._ar_chain(z0[chain], self.seed_g[self.lat_seed[mem[chain]]], x_g[chain], self.old_prop,
                                               self.old_steps, code=self.old_code, to_last_step=False)
-                        off[same] = z - z0[same]
+                        off[chain] = z - z0[chain]
                     # not "near": observe's shaping partner batch has that name
                     near_seed = self.lat_near[mem]
                     if near_seed.any() and self.cfg.lifelong.get("near_seed_offsets", "noise") == "noise":
