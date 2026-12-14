@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Subset
 
+from libero.lifelong.algos import world_replay
 from libero.lifelong.algos.base import Sequential
 from libero.lifelong.algos.er import ER, merge_datas
 from libero.lifelong.algos.offset_generator import (OffsetGenerator, ResMLP, SharedOffsetGenerator, flow_sample,
@@ -794,6 +795,8 @@ class SeedDriftER(ER):
             g = torch.Generator().manual_seed(self.cfg.seed * 1000 + task_id)
             entry["keep"] = (torch.rand(len(entry["cond"]), generator=g) < frac).to(entry["assign"].device)
         self.store.append(entry)
+        if self.cfg.lifelong.drift_compensation == "world_grad":
+            world_replay.finish(self, task_id, dataset, demo_and_time)
         if self._code_dim() > 0:
             demo, _ = demo_and_time(dataset)
             self.task_demo.append(demo.to(self.cfg.device))
@@ -947,6 +950,8 @@ class SeedDriftER(ER):
             "[error] bridge needs paired seeds (consecutive in the seed list), pred_grad with seed pairs, the AR chain " \
             "(latent_pred_ar_len > 0) and the basis head (latent_pred_basis_new > 0)"
         seed_ds = Indexed(seed_all)
+        if lc.drift_compensation == "world_grad":
+            world_replay.setup(self)
         if self._ar_len() > 0:
             self._setup_ar_tables()
             if lc.get("latent_pred_pretrain_steps", 0) > 0 and task == self.cfg.get("pretrain_n_tasks", 0):
@@ -982,7 +987,10 @@ class SeedDriftER(ER):
             nonseed = self._nonseed(e).to(dev)
             img = e["cond"][:, :R]
             s_img = img[e["seeds"]]
-            off.append((img - s_img[e["assign"]])[nonseed])
+            if lc.drift_compensation == "world_grad":
+                off.append(img.new_empty((int(nonseed.sum()), 0)))
+            else:
+                off.append((img - s_img[e["assign"]])[nonseed])
             low.append(e["cond"][nonseed, R:])
             acts.append(e["actions"][nonseed])
             task_of.append(torch.full((int(nonseed.sum()),), j, device=dev))
@@ -1133,6 +1141,11 @@ class SeedDriftER(ER):
             if self.bridge is not None:
                 head += 2 * sum(p.numel() for p in self.bridge.parameters())
             total = n_seed * lat16 + n_lat * side16 + head
+        elif mode == "world_grad":
+            head = 2 * sum(p.numel() for p in self.world.parameters())
+            total = n_seed * lat16 + n_lat * side16 + head
+            raw, _ = self._bytes_per_sample()
+            self.replay_cost["world_raw_seed_fp16_bytes"] = int(n_seed * raw + n_lat * side16 + head)
         elif mode == "noise_grad":
             head, total = 0, n_seed * lat16 + n_lat * (side16 + 2)
         elif mode == "lerp_grad":
@@ -2035,6 +2048,9 @@ class SeedDriftER(ER):
                     if keep > 0:
                         lat_act = smooth_action_chunks(lat_act, keep)
                     low = torch.cat([p_gen, low[:, self._prop_dim():]], 1)
+            elif mode == "world_grad":
+                world_replay.adapt(self)
+                off = world_replay.replay(self, seed_img.detach(), mem)
             elif mode == "pred_grad":
                 R = self._image_dim()
                 if self._ar_len() > 0:  # chained steps from the seed to the member

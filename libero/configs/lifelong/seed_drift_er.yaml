@@ -183,3 +183,11 @@ latent_pred_anchor: false
 refit_every: 200
 # ridge strength toward the identity, relative to the mean eigenvalue of X^T X of the seeds
 ridge_alpha: 1.0
+
+# world_grad uses one seed, signed path, target proprioception and a full visual output.
+# world_kind supports joint (regression), energy (one draw) and flow (eight integration steps).
+world_kind: energy
+world_steps: 2500
+world_self: true
+world_adapt_every: 16
+world_adapt_lr: 0.000015
