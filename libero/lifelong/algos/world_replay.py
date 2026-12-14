@@ -3,6 +3,7 @@ from pathlib import Path
 from copy import deepcopy
 import torch
 from .latent_world import P, World, path
+from .world_alignment import refresh
 
 
 def inputs(algo, seed, a, x):
@@ -35,7 +36,9 @@ def setup(algo):
     assert lc.seed_assign is None and lc.near_seed_reach is None and lc.latent_fraction == 1.
     assert not lc.latent_pred_weight and algo._prop_dim() == 18
     algo._setup_ar_tables()
-    algo.world_opt = torch.optim.AdamW(algo.world.parameters(), lr=lc.world_adapt_lr, fused=True)
+    algo.world_source = algo.world_readout = None
+    if not lc.get('world_align_every', 0):
+        algo.world_opt = torch.optim.AdamW(algo.world.parameters(), lr=lc.world_adapt_lr, fused=True)
     for e in algo.store:
         x = algo._nonseed(e).nonzero().flatten()
         assert (x-e["seeds"][e["assign"][x]]).abs().max() <= P, "member outside supported path"
@@ -44,11 +47,21 @@ def setup(algo):
 def replay(algo, z, mem):
     a = algo.seed_g[algo.lat_seed[mem]]
     x = algo.old_base[algo.lat_task[mem]] + algo.lat_sample[mem]
-    return generate(algo.world, inputs(algo, z, a, x)) - z
+    source = z if algo.world_source is None else algo.world_source[algo.lat_seed[mem]]
+    pred = generate(algo.world, inputs(algo, source, a, x))
+    if algo.world_readout is not None:
+        pred = algo.world_readout(pred, algo.lat_task[mem])
+    return pred - z
 
 
 def adapt(algo):
     """Periodic updates from fresh raw seeds only. Each other endpoint is exclusively a label."""
+    interval = algo.cfg.lifelong.get('world_align_every', 0)
+    if interval:
+        # Keep the predictor and its seed coordinates unchanged during policy optimization.
+        if algo.n_steps == 1 or algo.n_steps % interval == 0:
+            refresh(algo)
+        return
     if not algo.cfg.lifelong.world_adapt_every or algo.n_steps % algo.cfg.lifelong.world_adapt_every:
         return
     b = torch.randint(len(algo.seed_batches), (1,), generator=None).item()
@@ -78,8 +91,12 @@ def old_examples(algo):
         z = seeds[algo.lat_seed]
         start = a[algo.lat_seed]
         x = algo.old_base[algo.lat_task] + algo.lat_sample
+        source = z if algo.world_source is None else algo.world_source[algo.lat_seed]
         pred = torch.cat([generate(algo.world, inputs(algo, zs, aa, xx))
-                          for zs, aa, xx in zip(z.split(256), start.split(256), x.split(256))])
+                          for zs, aa, xx in zip(source.split(256), start.split(256), x.split(256))])
+        if algo.world_source is not None:
+            refresh(algo, seeds)
+            pred = algo.world_readout.ordered(pred, algo.lat_task)
         examples.append((z, start, x, pred))
     return examples
 
@@ -105,7 +122,9 @@ def finish(algo, task_id, dataset, demo_and_time):
     # Evaluation only. Neither reference provides training examples or gradients.
     refs = {}
     if task_id:
-        refs['adapted'] = deepcopy(algo.world).eval()
+        if algo.world_source is None:
+            refs['adapted'] = deepcopy(algo.world).eval()
+        algo.world_source = algo.world_readout = None
         refs['frozen'] = deepcopy(algo.world).eval()
         last = file.with_name(f'world_task{task_id-1}.pt')
         refs['frozen'].load_state_dict(torch.load(last, map_location=device, weights_only=True))

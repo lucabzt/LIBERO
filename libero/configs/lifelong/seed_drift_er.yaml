@@ -191,3 +191,6 @@ world_steps: 2500
 world_self: true
 world_adapt_every: 16
 world_adapt_lr: 0.000015
+# Positive values freeze the generator within each task and refresh a full camera readout every N steps.
+# Self-replay uses the readout on the old generator's outputs, then discards it after distillation.
+world_align_every: 0
