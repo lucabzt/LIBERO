@@ -11,7 +11,9 @@ latent_replay_ratio: 1.0
 # none (stale latents, control) | seed_offset (F_t(s) + F_j(x) - F_j(s)) |
 # seed_offset_map (F_t(s) + (F_j(x) - F_j(s)) W_j, W_j ridge map fit on task j's seeds, F_j -> F_t) |
 # seed_offset_grad (as seed_offset, F_t(s) from the raw seed replay of the same step, with encoder gradient;
-# one random cluster member per replayed seed as offset latent, latent_replay_ratio / refit_every unused)
+# one random cluster member per replayed seed as offset latent, latent_replay_ratio / refit_every unused) |
+# lerp_grad (seed_selection=grid: the member's latent as the interpolation of its two neighbouring seeds of the demo,
+# both through the encoder of now at every step, nothing learned)
 drift_compensation: seed_offset_map
 # results run directory of another SeedDriftER run (.../run_001): use its seed frames (seed_drift/task<j>.pt) instead of
 # selecting own ones (same-buffer comparisons with k-means seeds); null: off
@@ -46,7 +48,9 @@ seed_assign_reach: null
 # segment, so the seeds cover all phases of the task across the demos
 seed_stagger: false
 # seed_selection=trajectory: seeds every seed_spacing frames along whole demos (frame 0, spacing, ...), demo after demo
-# (evenly spread over the dataset) until the budget is used; samples of uncovered demos are not replayed as latents
+# (evenly spread over the dataset) until the budget is used; samples of uncovered demos are not replayed as latents.
+# seed_selection=grid: the same grid plus each covered demo's last frame (0: first and last frame only), whole demos only,
+# so every member lies between two seeds of its demo (lerp_grad)
 seed_spacing: 32
 # offset generator per task (drift_compensation=gen_grad): none | cond (offset given seed, proprio, action, dt)
 # | joint (offset, action, proprio given seed, dt; nothing stored per sample)

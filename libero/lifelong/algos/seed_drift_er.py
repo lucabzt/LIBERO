@@ -162,6 +162,30 @@ def trajectory_seeds(demo, ts, n_seeds, spacing):
     return torch.tensor(seeds), assign
 
 
+def grid_seeds(demo, ts, n_seeds, spacing):
+    """
+    Seeds on a grid along whole demos: frames 0, spacing, 2 spacing, ... and always the demo's last frame (spacing 0:
+    first and last frame only), whole demos only, taken evenly spread over the dataset while the budget allows. Every
+    other frame of a covered demo lies between two seeds of its demo (drift_compensation=lerp_grad) and is assigned to
+    the nearer one; samples of the other demos get assign -1 (not replayed).
+    """
+    n_demo = int(demo.max()) + 1
+    lens = torch.bincount(demo, minlength=n_demo)
+    starts = torch.cumsum(lens, 0) - lens
+    ends = [torch.arange(0, int(L) - 1, spacing) if spacing > 0 else torch.tensor([0]) for L in lens]
+    grids = [torch.cat([g, torch.tensor([int(L) - 1])]) for g, L in zip(ends, lens)]
+    n_cover = max(1, min(n_demo, int(n_seeds / sum(len(g) for g in grids) * n_demo)))
+    seeds, assign = [], torch.full_like(demo, -1)
+    for k in torch.linspace(0, n_demo - 1, n_cover).round().long().unique().tolist():
+        if len(seeds) + len(grids[k]) > n_seeds:
+            continue
+        first = len(seeds)
+        seeds += (int(starts[k]) + grids[k]).tolist()
+        t = torch.arange(int(lens[k]))
+        assign[int(starts[k]) + t] = first + (t[:, None] - grids[k][None]).abs().argmin(1)
+    return torch.tensor(seeds), assign
+
+
 def with_partners(anchors, demo, k, delta, generator):
     """
     anchors plus a partner `delta` frames after (near the demo's end: before) randomly chosen anchors in the same demo,
@@ -341,6 +365,26 @@ class WithSeedPartner(torch.utils.data.Dataset):
         data["seed_index"] = torch.tensor(i, dtype=torch.long)
         data["neighbor_index"] = torch.tensor(k, dtype=torch.long)
         data["neighbor_obs"] = self.seeds[k]["obs"]
+        return data
+
+
+class WithNeighborSeeds(torch.utils.data.Dataset):
+    """
+    Seed replay samples (seed_index) with the observations of the previous and the next seed of their demo (prev_obs,
+    next_obs; the seed itself at a demo's ends): drift_compensation=lerp_grad.
+    """
+
+    def __init__(self, seeds, prev, nxt):
+        self.seeds, self.prev, self.nxt = seeds, prev, nxt
+
+    def __len__(self):
+        return len(self.seeds)
+
+    def __getitem__(self, i):
+        data = self.seeds[i]
+        data["seed_index"] = torch.tensor(i, dtype=torch.long)
+        data["prev_obs"] = self.seeds[int(self.prev[i])]["obs"]
+        data["next_obs"] = self.seeds[int(self.nxt[i])]["obs"]
         return data
 
 
@@ -676,6 +720,13 @@ class SeedDriftER(ER):
                 print(f"[info] SeedDriftER: paired seeds: {len(seeds)} seeds in {int((torch.bincount(demo[seeds]) > 0).sum())} "
                       f"of {int(demo.max()) + 1} demos, {int((assign >= 0).float().mean() * 100)}% of the samples covered")
                 seeds, assign = seeds.to(X.device), assign.to(X.device)
+            elif self.cfg.lifelong.seed_selection == "grid":
+                spacing = self.cfg.lifelong.get("seed_spacing", 32)
+                seeds, assign = grid_seeds(demo, ts, k, spacing)
+                print(f"[info] SeedDriftER: grid seeds every {spacing or 'whole demo'} frames + each demo's last frame: "
+                      f"{len(seeds)} seeds in {int((torch.bincount(demo[seeds]) > 0).sum())} of {int(demo.max()) + 1} "
+                      f"demos, {int((assign >= 0).float().mean() * 100)}% of the samples covered")
+                seeds, assign = seeds.to(X.device), assign.to(X.device)
             elif self.cfg.lifelong.seed_selection == "staggered_pairs":
                 seeds, assign = staggered_pair_seeds(demo, ts, k)
                 n_pairs = int((torch.bincount(demo[seeds]) > 1).sum())
@@ -905,6 +956,9 @@ class SeedDriftER(ER):
                 seed_ds = WithSeedPartner(seed_all, self._seed_partners())
             else:
                 seed_ds = WithNeighbor(seed_all, torch.utils.data.ConcatDataset(self._seed_neighbors()))
+        if lc.drift_compensation == "lerp_grad":
+            assert lc.get("seed_selection", "kmeans") == "grid", "[error] lerp_grad needs grid seeds (both demo ends seeds)"
+            seed_ds = WithNeighborSeeds(seed_all, *self._neighbor_seeds())
         self.seed_loader = iter(DataLoader(
             seed_ds, batch_size=max(1, round(self.cfg.lifelong.replay_ratio * bs)),
             num_workers=self.cfg.train.num_workers, sampler=EndlessRandomSampler(len(seed_all), self.cfg.seed + task)))
@@ -946,6 +1000,8 @@ class SeedDriftER(ER):
                                    torch.zeros(int(self._nonseed(e).sum()), dtype=torch.bool, device=dev)
                                    for e in self.store])
         self.lat_same = self._members_of_own_demo() & ~self.lat_near
+        if lc.drift_compensation == "lerp_grad":
+            self._setup_lerp()
         self.seed_task, self.seed_stale = torch.cat(self.seed_task), torch.cat(self.seed_stale)
         self.seed_var = self.seed_stale.var(0).mean().clamp(min=1e-8)  # scale of the seed distillation loss
         self.lat_gen = torch.Generator(device=dev).manual_seed(self.cfg.seed + task)
@@ -988,6 +1044,46 @@ class SeedDriftER(ER):
               f"compensation {self.cfg.lifelong.drift_compensation}, "
               f"{self.replay_cost['buffer_bytes'] / 1e6:.1f} MB (all raw: "
               f"{self.replay_cost['buffer_bytes_if_all_raw'] / 1e6:.1f} MB)")
+
+    def _neighbor_seeds(self):
+        """For every seed (index into all past seeds) the previous and the next seed of its demo, itself at the ends."""
+        prev, nxt, base = [], [], 0
+        for ds, e in zip(self.datasets, self.store):
+            d = demo_and_time(ds)[0][e["seeds"].cpu()]
+            i = torch.arange(len(d))
+            same = d[1:] == d[:-1]
+            prev.append(base + torch.where(torch.cat([torch.tensor([False]), same]), i - 1, i))
+            nxt.append(base + torch.where(torch.cat([same, torch.tensor([False])]), i + 1, i))
+            base += len(d)
+        return torch.cat(prev), torch.cat(nxt)
+
+    def _setup_lerp(self):
+        """lerp_grad: per replayed latent whether its neighbouring seed is the next one, and its position tau toward it."""
+        tau, after = [], []
+        for ds, e in zip(self.datasets, self.store):
+            x = torch.nonzero(self._nonseed(e)).squeeze(1)
+            s, a = e["seeds"], e["assign"][x]
+            nxt = x > s[a]
+            b = a + 2 * nxt.long() - 1
+            demo = demo_and_time(ds)[0].to(x.device)
+            assert (demo[s[b]] == demo[x]).all(), "[error] lerp_grad: a member without a seed of its demo on both sides"
+            tau.append((x - s[a]).abs().float() / (s[b] - s[a]).abs().float())
+            after.append(nxt)
+        self.lat_tau, self.lat_after = torch.cat(tau), torch.cat(after)
+
+    @torch.no_grad()
+    def _lerp_offsets(self, data, n_cur, prev_obs, next_obs, valid, mem, z_s):
+        """
+        drift_compensation=lerp_grad: a member between its seed and the neighbouring seed of its demo on its side, both
+        through the encoder of now (train mode, as the step's seeds): offset tau (z_n - z_s) from its seed, nothing learned.
+        """
+        def encode(obs):
+            b = self.policy._dp_batch({"obs": self.map_tensor_to_device(obs), "task_emb": data["task_emb"][n_cur:],
+                                       "actions": data["actions"][n_cur:]})
+            return self.policy.dp.obs_encoder(self.policy.dp.normalizer.normalize(b["obs"]))[valid, :self._image_dim()]
+
+        z_n = torch.where(self.lat_after[mem][:, None], encode(next_obs), encode(prev_obs))
+        return self.lat_tau[mem][:, None] * (z_n - z_s)
 
     def _members_of_own_demo(self):
         """
@@ -1039,6 +1135,8 @@ class SeedDriftER(ER):
             total = n_seed * lat16 + n_lat * side16 + head
         elif mode == "noise_grad":
             head, total = 0, n_seed * lat16 + n_lat * (side16 + 2)
+        elif mode == "lerp_grad":
+            head, total = 0, n_seed * lat16 + n_lat * side16
         else:
             head, total = 0, (n_seed + n_lat) * lat16
         self.replay_cost["storage_bytes_fp16"] = int(total)
@@ -1900,6 +1998,7 @@ class SeedDriftER(ER):
         nb_obs = buf.pop("neighbor_obs", None)
         nb_index = buf.pop("neighbor_index", None)
         nb_index = None if nb_index is None else nb_index.to(self.cfg.device)
+        prev_obs, next_obs = buf.pop("prev_obs", None), buf.pop("next_obs", None)
         n_cur = data["actions"].shape[0]
         data = self.map_tensor_to_device(merge_datas(data, buf))
         self.optimizer.zero_grad()
@@ -1987,6 +2086,8 @@ class SeedDriftER(ER):
                 if os.environ.get("SDR_NAN_DEBUG"):
                     self.dbg_off_max = off.abs().max().item()
                     self.dbg_seed_max = seed_img.detach().abs().max().item()
+            elif mode == "lerp_grad":
+                off = self._lerp_offsets(data, n_cur, prev_obs, next_obs, valid, mem, seed_img.detach())
             elif mode != "oracle_grad":
                 off = self._step_offsets(mode, mem)
             if mode == "oracle_grad":
