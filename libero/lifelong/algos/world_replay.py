@@ -217,8 +217,9 @@ def validate(algo, stage, demo_and_time, refs):
 def begin(algo):
     """Run after the old replay index has been built and before the first policy step."""
     lc = algo.cfg.lifelong
-    assert lc.world_continuous in ('static', 'dynamic') and lc.world_kind == 'energy'
-    assert lc.world_self and not lc.world_align_every and not lc.latent_pred_weight
+    assert lc.world_continuous in ('static', 'dynamic', 'real') and lc.world_kind == 'energy'
+    assert lc.world_self == (lc.world_continuous != 'real')
+    assert not lc.world_align_every and not lc.latent_pred_weight
     assert not lc.member_encoder_grad and not algo.cfg.get('pretrain_n_tasks', 0)
     if algo.current_task == 0:
         algo.world = World(algo._image_dim(), kind='energy').to(algo.cfg.device).eval()
@@ -267,6 +268,11 @@ class Continuous:
                     batch = inputs(algo, seeds[algo.lat_seed[m]], self.start[m], self.end[m])
                     self.fixed[m] = algo.world.offset(*batch, self.noise[m])
             extra = self.fixed.numel()*self.fixed.element_size()
+        elif self.mode == 'real':
+            # Consume the same random numbers before sampling the real seed pairs.
+            # No teacher, offset cache or persistent random table in this control.
+            self.noise = self.noise.new_empty(0)
+            extra = 0
         else:
             self.teacher = deepcopy(algo.world).eval().requires_grad_(False)
             extra = sum(p.numel()*p.element_size() for p in self.teacher.parameters())
@@ -311,7 +317,7 @@ class Continuous:
             return current, None
         src, dst, seed = z[2*n:,:r].split(k)
         real = (*inputs(algo, src, algo.seed_g[i], algo.seed_g[i ^ 1]), dst)
-        synthetic = inputs(algo, seed, self.start[m], self.end[m])
+        synthetic = None if self.mode == 'real' else inputs(algo, seed, self.start[m], self.end[m])
         return current, (real, synthetic, m)
 
     @torch.no_grad()
@@ -335,10 +341,13 @@ class Continuous:
                 merged = [torch.cat(v) for v in zip(current, real)]
                 scores = model.loss(*merged, reduce=False)
                 n = len(current[0])
-                target = self.target(batch, m)
-                pred = model.offset(*batch, self.noise[m])
-                scale = model.scale(batch[0], batch[2]).clamp(min=.001)
-                distill = ((pred-target)/scale).square().mean()
+                if self.mode == 'real':
+                    distill = scores.new_zeros(())
+                else:
+                    target = self.target(batch, m)
+                    pred = model.offset(*batch, self.noise[m])
+                    scale = model.scale(batch[0], batch[2]).clamp(min=.001)
+                    distill = ((pred-target)/scale).square().mean()
                 loss = .5*scores[:n].mean()+.25*scores[n:].mean()+.25*distill
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
