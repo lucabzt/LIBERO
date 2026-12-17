@@ -194,7 +194,7 @@ world_adapt_lr: 0.000015
 # Positive values freeze the generator within each task and refresh a full camera readout every N steps.
 # Self-replay uses the readout on the old generator's outputs, then discards it after distillation.
 world_align_every: 0
-world_continuous: null  # static or dynamic offsets, or real pairs only with world_self=false
+world_continuous: null  # static or dynamic offsets, mixed (static direction, dynamic size), or real pairs only with world_self=false
 world_continuous_lr: 0.0001
 # Positive values: the output is coefficients in an orthonormal basis of the normalized displacements that grows by
 # this many directions per task (as latent_pred_basis_new); 0 is the full visual output.

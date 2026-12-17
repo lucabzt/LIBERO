@@ -233,7 +233,7 @@ def validate(algo, stage, demo_and_time, refs):
 def begin(algo):
     """Run after the old replay index has been built and before the first policy step."""
     lc = algo.cfg.lifelong
-    assert lc.world_continuous in ('static', 'dynamic', 'real') and lc.world_kind == 'energy'
+    assert lc.world_continuous in ('static', 'dynamic', 'mixed', 'real') and lc.world_kind == 'energy'
     assert lc.world_self == (lc.world_continuous != 'real')
     assert not lc.world_align_every and not lc.latent_pred_weight
     assert not lc.member_encoder_grad and not algo.cfg.get('pretrain_n_tasks', 0)
@@ -274,7 +274,12 @@ class Continuous:
                     for k in algo.policy.rgb_keys+algo.policy.low_dim_keys}
         self.emb = torch.cat([b['task_emb'] for b in algo.seed_batches])
         algo.world.eval()
-        if self.mode == 'static':
+        extra = 0
+        if self.mode == 'real':
+            # Consume the same random numbers before sampling the real seed pairs.
+            # No teacher, offset cache or persistent random table in this control.
+            self.noise = self.noise.new_empty(0)
+        if self.mode in ('static', 'mixed'):
             training = algo.policy.training
             algo.policy.eval()
             seeds = torch.cat([algo.policy.encode_latents(b)[0][:, :self.r] for b in algo.seed_batches])
@@ -284,15 +289,10 @@ class Continuous:
                 for m in torch.arange(len(self.end), device=cfg.device).split(128):
                     batch = inputs(algo, seeds[algo.lat_seed[m]], self.start[m], self.end[m])
                     self.fixed[m] = algo.world.offset(*batch, self.noise[m])
-            extra = self.fixed.numel()*self.fixed.element_size()
-        elif self.mode == 'real':
-            # Consume the same random numbers before sampling the real seed pairs.
-            # No teacher, offset cache or persistent random table in this control.
-            self.noise = self.noise.new_empty(0)
-            extra = 0
-        else:
+            extra += self.fixed.numel()*self.fixed.element_size()
+        if self.mode in ('dynamic', 'mixed'):
             self.teacher = deepcopy(algo.world).eval().requires_grad_(False)
-            extra = sum(p.numel()*p.element_size() for p in self.teacher.parameters())
+            extra += sum(p.numel()*p.element_size() for p in self.teacher.parameters())
         algo.replay_cost.update(continuous_noise_bytes=self.noise.numel()*self.noise.element_size(),
                                 continuous_target_bytes=extra)
         print(f'[continuous] {len(self.valid)} directed real pairs, {len(self.end)} members, '
@@ -341,7 +341,14 @@ class Continuous:
     def target(self, batch, m):
         if self.mode == 'static':
             return self.fixed[m]
-        return self.teacher.offset(*batch, self.noise[m])
+        teacher = self.teacher.offset(*batch, self.noise[m])
+        if self.mode == 'dynamic':
+            return teacher
+        # Fixed offsets keep their direction but shrink over tasks, recomputed ones keep their size but lose the
+        # direction: take the cached direction with the teacher's size, per camera.
+        fixed = self.fixed[m].view(len(m), 2, -1)
+        size = teacher.view(len(m), 2, -1).float().norm(dim=2, keepdim=True)
+        return (fixed / fixed.norm(dim=2, keepdim=True).clamp(min=1e-6) * size).flatten(1)
 
     def step(self, algo, data, partner):
         current, previous = self.examples(algo, data, partner)
