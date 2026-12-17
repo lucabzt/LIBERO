@@ -33,11 +33,18 @@ class Block(nn.Module):
 
 
 class World(nn.Module):
-    def __init__(self, r=2048, kind="joint", d=192, depth=3):
+    def __init__(self, r=2048, kind="joint", d=192, depth=3, basis=0):
         super().__init__()
         self.kind = kind
         self.path_mode = "full"
         self.r = r
+        self.basis = basis
+        if basis:
+            # lifelong.world_basis_new: the output is coefficients in a shared orthonormal basis of the normalized
+            # displacements that grows with every task, as the AR head's (BasisFlowHead); unused directions masked.
+            assert kind == "energy"
+            self.register_buffer("V", torch.zeros(basis, r))
+            self.register_buffer("k", torch.tensor(0))
         self.register_buffer("gain", torch.tensor([1., 1., 1., 6., 6., 6., 1.]))
         if kind == "flat":
             self.net = nn.Sequential(nn.Linear(r+P*7+9+18, 768), nn.LayerNorm(768), nn.SiLU(),
@@ -49,7 +56,7 @@ class World(nn.Module):
         self.pos = nn.Parameter(torch.randn(1, self.n+P//8, d)*0.15)
         self.blocks = nn.Sequential(*[Block(d) for _ in range(depth)])
         self.head = nn.Sequential(nn.LayerNorm(d*self.n), nn.Linear(d*self.n, 768), nn.SiLU(),
-                                  nn.Linear(768, r))
+                                  nn.Linear(768, basis or r))
         if kind == "energy":
             # Condition the noise amplitude on the latent and path. Each random draw goes through
             # the full nonlinear output head, allowing correlated variability across both cameras.
@@ -85,9 +92,9 @@ class World(nn.Module):
             amplitude = F.softplus(self.amplitude(h.flatten(1)).float())
             if draw_noise is not None:
                 # Couple student and teacher without changing the energy-score draws.
-                return self.head[2:](mu + amplitude*draw_noise).float()
+                return self.out(mu + amplitude*draw_noise)
             def draw():
-                return self.head[2:](mu + amplitude*torch.randn_like(mu)).float()
+                return self.out(mu + amplitude*torch.randn_like(mu))
             if self.training:
                 return draw(), draw()
             return draw()
@@ -95,6 +102,28 @@ class World(nn.Module):
         if noisy is not None:
             y = y + self.local(h).flatten(1).float()
         return y
+
+    def out(self, hidden):
+        y = self.head[2:](hidden).float()
+        if not self.basis:
+            return y
+        return (y * (torch.arange(self.basis, device=y.device) < self.k)) @ self.V
+
+    @torch.no_grad()
+    def grow(self, d, n):
+        """Adds the top n directions of the normalized displacements d (N, r) outside the current span. Their output
+        weights start at zero, so the model's predictions do not change. Returns the median relative error of d
+        through the grown basis."""
+        k = int(self.k)
+        n = min(n, self.basis - k)
+        r = d - (d @ self.V[:k].T) @ self.V[:k]
+        _, _, Vh = torch.linalg.svd(r, full_matrices=False)
+        new = Vh[:n] - (Vh[:n] @ self.V[:k].T) @ self.V[:k]
+        self.V[k:k + n] = torch.linalg.qr(new.T)[0].T
+        self.head[-1].weight[k:k + n] = 0
+        self.head[-1].bias[k:k + n] = 0
+        self.k.fill_(k + n)
+        return ((((d @ self.V.T) @ self.V) - d).norm(dim=1) / d.norm(dim=1)).median().item()
 
     @staticmethod
     def scale(z, dt):

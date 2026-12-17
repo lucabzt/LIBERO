@@ -109,7 +109,7 @@ def finish(algo, task_id, dataset, demo_and_time):
     device = algo.cfg.device
     r = algo._image_dim()
     if task_id == 0 and not hasattr(algo, 'world'):
-        algo.world = World(r, kind=lc.world_kind).to(device).eval()
+        algo.world = World(r, kind=lc.world_kind, basis=lc.get('world_basis_new', 0)*algo.n_tasks).to(device).eval()
     file = Path(algo.experiment_dir)/'seed_drift'/f'world_task{task_id}.pt'
     if lc.get('world_continuous') and getattr(algo, 'continuous', None) is not None:
         run = algo.continuous
@@ -144,6 +144,8 @@ def finish(algo, task_id, dataset, demo_and_time):
     lo = (-t).clamp(min=-64).to(device)
     hi = (torch.bincount(demo)[demo]-1-t).clamp(max=64).to(device)
     z = algo.store[task_id]['cond'][:, :r]
+    if algo.world.basis:
+        grow_basis(algo, task_id, z, lo, hi)
     opt = torch.optim.AdamW(algo.world.parameters(), lr=3.5e-4, fused=True)
     steps = lc.world_steps
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps, eta_min=3.5e-5)
@@ -167,6 +169,20 @@ def finish(algo, task_id, dataset, demo_and_time):
     torch.save(algo.world.state_dict(), file.with_suffix('.tmp'))
     file.with_suffix('.tmp').replace(file)
     validate(algo, task_id, demo_and_time, refs)
+
+
+@torch.no_grad()
+def grow_basis(algo, task_id, z, lo, hi):
+    """lifelong.world_basis_new: the new task's normalized displacements, drawn like the end-of-task fit's pairs, add
+    their top directions to the output basis."""
+    g = torch.Generator(device=z.device).manual_seed(algo.cfg.seed*1000+task_id)
+    a = torch.randint(len(z), (30000,), device=z.device, generator=g)
+    dt = lo[a]+(torch.rand(len(a), device=z.device, generator=g)*(hi[a]-lo[a])).long()
+    x = a+dt+(dt >= 0).long()
+    delta = (z[x]-z[a]).float()/World.scale(z[a].float(), x-a).clamp(min=.001)
+    lost = algo.world.grow(delta, algo.cfg.lifelong.world_basis_new)
+    print(f'[world] basis + {algo.cfg.lifelong.world_basis_new} directions of task {task_id} '
+          f'({int(algo.world.k)} in total), its displacements through the basis lose {lost:.2f} (median, relative)')
 
 
 @torch.no_grad()
@@ -221,6 +237,7 @@ def begin(algo):
     assert lc.world_self == (lc.world_continuous != 'real')
     assert not lc.world_align_every and not lc.latent_pred_weight
     assert not lc.member_encoder_grad and not algo.cfg.get('pretrain_n_tasks', 0)
+    assert not lc.get('world_basis_new', 0), "the basis grows at the end-of-task fit, which continuous training skips"
     if algo.current_task == 0:
         algo.world = World(algo._image_dim(), kind='energy').to(algo.cfg.device).eval()
     algo.continuous = Continuous(algo)

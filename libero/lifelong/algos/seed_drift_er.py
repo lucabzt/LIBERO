@@ -1150,7 +1150,7 @@ class SeedDriftER(ER):
                 head += 2 * sum(p.numel() for p in self.bridge.parameters())
             total = n_seed * lat16 + n_lat * side16 + head
         elif mode == "world_grad":
-            head = 2 * sum(p.numel() for p in self.world.parameters())
+            head = 2 * sum(v.numel() for v in self.world.state_dict().values())  # with lifelong.world_basis_new's basis
             total = n_seed * lat16 + n_lat * side16 + head
             raw, _ = self._bytes_per_sample()
             self.replay_cost["world_raw_seed_fp16_bytes"] = int(n_seed * raw + n_lat * side16 + head)
