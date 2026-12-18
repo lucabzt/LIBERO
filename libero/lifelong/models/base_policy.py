@@ -59,6 +59,10 @@ class BasePolicy(nn.Module, metaclass=PolicyMeta):
 
         policy_cfg = cfg.policy
 
+        self.img_aug = None
+        if len(cfg.data.obs.modality.rgb) == 0:
+            return
+
         # add data augmentation for rgb inputs
         color_aug = eval(policy_cfg.color_aug.network)(
             **policy_cfg.color_aug.network_kwargs
