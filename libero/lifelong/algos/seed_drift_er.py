@@ -110,6 +110,41 @@ def paired_seeds(demo, ts, n_seeds, per_demo=2):
     return torch.tensor(seeds), assign
 
 
+def fill_seeds(demo, seeds, n_extra):
+    """
+    lifelong.seed_fill: keeps the given seeds and adds up to n_extra more where they help most. Each extra seed goes to
+    the demo, and the frame in it, that lowers the demo's largest distance from a frame to its nearest seed the most,
+    one at a time. Every sample of a demo with seeds is assigned to its nearest seed, the others get -1.
+    """
+    n_demo = int(demo.max()) + 1
+    lens = torch.bincount(demo, minlength=n_demo)
+    starts = torch.cumsum(lens, 0) - lens
+    per_demo = {k: (seeds[demo[seeds] == k] - starts[k]).tolist() for k in demo[seeds].unique().tolist()}
+
+    def best_addition(frames, n):
+        t = torch.arange(n)
+        current = (t[:, None] - torch.tensor(frames)[None]).abs().min(1).values
+        worst = torch.minimum(current[:, None], (t[:, None] - t[None]).abs()).max(0).values
+        candidate = int(worst.argmin())
+        return int(current.max()) - int(worst[candidate]), candidate
+
+    gains = {k: best_addition(f, int(lens[k])) for k, f in per_demo.items()}
+    for _ in range(n_extra):
+        k = max(gains, key=lambda d: gains[d][0])
+        if gains[k][0] <= 0:
+            break
+        per_demo[k].append(gains[k][1])
+        gains[k] = best_addition(per_demo[k], int(lens[k]))
+    out, assign = [], torch.full_like(demo, -1)
+    for k, frames in sorted(per_demo.items()):
+        frames = torch.tensor(sorted(frames))
+        first = len(out)
+        out += (int(starts[k]) + frames).tolist()
+        t = torch.arange(int(lens[k]))
+        assign[int(starts[k]) + t] = first + (t[:, None] - frames[None]).abs().argmin(1)
+    return torch.tensor(out), assign
+
+
 def staggered_pair_seeds(demo, ts, n_seeds):
     """
     One seed per demo at relative position (k + 0.5) / n_demos of demo k (as temporal_seeds with stagger: across the
@@ -722,6 +757,8 @@ class SeedDriftER(ER):
                 seeds, assign = seeds.to(X.device), assign.to(X.device)
             elif self.cfg.lifelong.seed_selection == "paired":
                 seeds, assign = paired_seeds(demo, ts, k, self.cfg.lifelong.get("seed_per_demo", 2))
+                if self.cfg.lifelong.get("seed_fill", False):
+                    seeds, assign = fill_seeds(demo, seeds, k - len(seeds))
                 print(f"[info] SeedDriftER: paired seeds: {len(seeds)} seeds in {int((torch.bincount(demo[seeds]) > 0).sum())} "
                       f"of {int(demo.max()) + 1} demos, {int((assign >= 0).float().mean() * 100)}% of the samples covered")
                 seeds, assign = seeds.to(X.device), assign.to(X.device)

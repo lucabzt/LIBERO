@@ -31,6 +31,7 @@ seed_selection: kmeans
 # seed_selection=paired: seeds per covered demo (2: pairs half a demo apart; 3: triples a third apart in a third fewer
 # demos, the user's fewer-demos idea)
 seed_per_demo: 2
+seed_fill: false  # paired layout: fill the rest of the seed budget where an extra seed shortens a demo's longest gap most
 # | facility (greedy facility location on latent cost + seed_facility_cross for a seed of another demo + seed_facility_time
 # per 100 frames within the demo: with the default cross cost every demo gets a seed, placed where its own frames are
 # cheapest to reach; use with seed_assign=hybrid or demo)
