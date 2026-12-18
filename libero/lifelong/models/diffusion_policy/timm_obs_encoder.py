@@ -158,6 +158,9 @@ class TimmObsEncoder(ModuleAttrMixin):
             if type == 'rgb':
                 assert image_shape is None or image_shape == shape[1:]
                 image_shape = shape[1:]
+        # LIBERO: no camera at all (data.obs.modality.rgb=[]): the policy sees only the low-dim obs and the task embedding
+        if image_shape is None:
+            transforms = None
         # LIBERO: in eval mode the random crop is replaced by a center crop of the same size
         eval_transforms = transforms
         if transforms is not None and not isinstance(transforms[0], torch.nn.Module):
@@ -194,7 +197,7 @@ class TimmObsEncoder(ModuleAttrMixin):
             else:
                 raise RuntimeError(f"Unsupported obs type: {type}")
         
-        feature_map_shape = [x // downsample_ratio for x in image_shape]
+        feature_map_shape = [x // downsample_ratio for x in image_shape] if image_shape is not None else [1, 1]
         if feature_aggregation == 'spatial_softmax':
             # a head per camera, appended to its model (one shared head if share_rgb_model)
             head = SpatialSoftmax(feature_dim, feature_map_shape, num_keypoints, keypoint_out_dim)
