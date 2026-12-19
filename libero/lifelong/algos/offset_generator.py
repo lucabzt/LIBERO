@@ -50,6 +50,25 @@ class ResMLP(nn.Module):
         return self.out(h)
 
 
+class RepeatedRows:
+    """The rows of torch.cat([a.repeat(reps, 1), b]) without materializing the repeats: the same rows for the same
+    indices, so train_flow draws exactly the same minibatches (the repeats cost several GB on LIBERO-Long)."""
+
+    def __init__(self, a, reps, b):
+        self.a, self.b, self.n = a, b, reps * len(a)
+        self.device = a.device
+        self.dtype = torch.promote_types(a.dtype, b.dtype)
+
+    def __len__(self):
+        return self.n + len(self.b)
+
+    def __getitem__(self, i):
+        out = self.b[(i - self.n).clamp(min=0)].to(self.dtype)
+        first = i < self.n
+        out[first] = self.a[i[first] % len(self.a)].to(self.dtype)
+        return out
+
+
 def train_flow(model, Y, C, steps, lr=3e-4, bs=512, seed=0):
     """Rectified-flow training of model.net on targets Y given conditions C, from the model's current weights."""
     g = torch.Generator(device=Y.device).manual_seed(seed)
@@ -229,7 +248,7 @@ class SharedOffsetGenerator(nn.Module):
         Y = self.coords(d, self.n_tasks - 1)
         if Y_old is not None:
             reps = max(1, round(new_task_share / (1 - new_task_share) * len(Y_old) / len(Y))) if new_task_share > 0 else 1
-            Y, C = torch.cat([Y.repeat(reps, 1), Y_old]), torch.cat([C.repeat(reps, 1), old_C])
+            Y, C = RepeatedRows(Y, reps, Y_old), RepeatedRows(C, reps, old_C)
         return train_flow(self, Y, C, steps, seed=seed)
 
     def storage_bytes(self):
