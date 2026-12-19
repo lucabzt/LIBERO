@@ -1,0 +1,348 @@
+"""
+drift_compensation=patch_grad: the generator works on the policy encoder's feature maps before their spatial averaging
+(one token per camera, frame and map position, as the patch tokens of JEPA-style world models); the replayed latent is
+its output averaged with the encoder's spatial embedding. Offline (experiments/2026-12-19_patch_generator_check) this
+representation lost clearly less under encoder drift than the averaged latent.
+
+AR-32's regime (run_ss10p_ar32_det.sh): hops of at most HOP frames chained from the seed, trained on the last hop of
+the generator's own chain; current-task pairs up to lifelong.patch_max_dt frames apart during the task and in an
+end-of-task fit (lifelong.patch_end_steps, half of every step self-replay); during the task also raw seed pairs of the
+old tasks and self-replay targets drawn at the start of the task, equal weights. Unlike AR-32: deterministic regression
+on the averaged latent (no flow, no PCA basis), own optimizer, targets from the encoder of now without gradient (the
+encoder gets none from the generator, so no EMA target is needed).
+"""
+from contextlib import contextmanager
+from pathlib import Path
+
+import torch
+from torch import nn
+from torch.utils.data import DataLoader
+
+from libero.lifelong.algos.er import merge_datas
+from libero.lifelong.algos.latent_world import Block, path
+
+HOP = 32
+MOTION_TOKENS = 8
+
+
+class PatchPredictor(nn.Module):
+    """Map tokens of the start frame and motion tokens through a transformer, a residual on every map token."""
+
+    def __init__(self, n_tokens, channels, prop_dim, d, depth):
+        super().__init__()
+        self.inp = nn.Linear(channels, d)
+        self.motion = nn.Linear(HOP // MOTION_TOKENS * 7 + 7 + 2 + 2 * prop_dim, d)
+        self.pos = nn.Parameter(torch.randn(1, n_tokens + MOTION_TOKENS, d) * 0.02)
+        self.blocks = nn.Sequential(*[Block(d) for _ in range(depth)])
+        self.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, channels))
+        nn.init.zeros_(self.out[1].weight)
+        nn.init.zeros_(self.out[1].bias)
+        self.register_buffer("gain", torch.tensor([1., 1., 1., 6., 6., 6., 1.]))
+
+    def forward(self, maps, actions, dt, prop_start, prop_end):
+        b, n = maps.shape[:2]
+        a = actions * self.gain
+        sign = dt.sign().float()[:, None]
+        total = torch.cat([a.sum(1) * sign / 12, sign, dt.abs().float()[:, None] / HOP, prop_start, prop_end], 1)
+        chunks = a.reshape(b, MOTION_TOKENS, -1)
+        motion = self.motion(torch.cat([chunks, total[:, None].expand(-1, MOTION_TOKENS, -1)], 2))
+        h = torch.cat([self.inp(maps), motion], 1) + self.pos
+        return maps + self.out(self.blocks(h)[:, :n])
+
+
+@contextmanager
+def capture(encoder):
+    """The raw feature map of every camera's backbone, from the encoder's forward passes inside the block."""
+    maps = {}
+    hooks = [encoder.key_model_map[k].register_forward_hook(lambda module, inp, out, k=k: maps.__setitem__(k, out))
+             for k in encoder.rgb_keys]
+    try:
+        yield maps
+    finally:
+        for hook in hooks:
+            hook.remove()
+
+
+def tokens(encoder, maps, n):
+    """(n, cameras x frames x positions, channels), ordered as the latent: camera, then frame, then position."""
+    return torch.cat([maps[k].flatten(2).transpose(1, 2).reshape(n, -1, maps[k].shape[1]) for k in encoder.rgb_keys], 1)
+
+
+def pool(maps, emb):
+    """The encoder's spatial_embedding aggregation of every camera and frame, concatenated as in the latent."""
+    return (maps.unflatten(1, (-1, emb.shape[0])) * emb).mean(2).flatten(1)
+
+
+def hop(model, maps, a, x, prop, steps):
+    """One step from frame a to frame x (|x - a| <= HOP; index tensors into the prop / steps tables)."""
+    actions, dt = path(steps, a, x)
+    with torch.autocast("cuda", torch.bfloat16):
+        return model(maps, actions[:, :HOP], dt, prop[a], prop[x]).float()
+
+
+@torch.no_grad()
+def chain(model, maps, a, b, prop, steps, last=False):
+    """Hops of at most HOP frames from frame a toward frame b, each from the previous hop's output. last: stop before the
+    final hop (the generator trains that one from its own chain). Returns the maps and the frame reached."""
+    maps, cur = maps.clone(), a.clone()
+    while True:
+        rem = b - cur
+        i = torch.nonzero(rem.abs() > HOP if last else rem != 0).squeeze(1)
+        if len(i) == 0:
+            return maps, cur
+        nxt = cur[i] + rem[i].clamp(-HOP, HOP)
+        maps[i] = hop(model, maps[i], cur[i], nxt, prop, steps)
+        cur[i] = nxt
+
+
+def track_scale(algo, target):
+    v = target.detach().var(0).mean()
+    algo.patch_var = v if algo.patch_var is None else 0.99 * algo.patch_var + 0.01 * v
+
+
+def pair_loss(algo, maps, a, b, prop, steps, target, emb):
+    start, cur = chain(algo.patch, maps, a, b, prop, steps, last=True)
+    pred = pool(hop(algo.patch, start, cur, b, prop, steps), emb)
+    return (pred - target).square().mean() / algo.patch_var
+
+
+def self_replay_loss(algo, n):
+    i = torch.randint(len(algo.patch_sr_y), (n,), device=algo.patch_sr_y.device)
+    m = algo.patch_sr_members[i]
+    a, x = algo.seed_g[algo.lat_seed[m]], algo.old_base[algo.lat_task[m]] + algo.lat_sample[m]
+    out = hop(algo.patch, algo.patch_sr_maps[algo.lat_seed[m]].float(), a, x, algo.old_prop, algo.old_steps)
+    return (pool(out, algo.patch_sr_emb) - algo.patch_sr_y[i].float()).square().mean() / algo.patch_var
+
+
+def step(model, opt, loss):
+    opt.zero_grad(set_to_none=True)
+    loss.backward()
+    nn.utils.clip_grad_norm_(model.parameters(), 1.)
+    opt.step()
+
+
+def get_model(algo):
+    if algo.patch is None:
+        lc, enc = algo.cfg.lifelong, algo.policy.dp.obs_encoder
+        positions, channels = enc.spatial_embedding.shape
+        n = len(enc.rgb_keys) * algo.policy.n_obs_steps * positions
+        algo.patch = PatchPredictor(n, channels, algo._prop_dim(), lc.patch_width, lc.patch_depth).to(algo.cfg.device)
+        print(f"[patch] generator: {n} map tokens of {channels} channels, width {lc.patch_width}, depth {lc.patch_depth}, "
+              f"{sum(p.numel() for p in algo.patch.parameters()) / 1e6:.2f} M parameters")
+    return algo.patch
+
+
+@torch.no_grad()
+def encode(algo, dataset, num_workers):
+    """Map tokens (fp16), latents and step actions of every frame through the encoder of now (eval, center crop)."""
+    enc = algo.policy.dp.obs_encoder
+    training = algo.policy.training
+    algo.policy.eval()
+    maps, conds, steps = [], [], []
+    for data in DataLoader(dataset, batch_size=128, shuffle=False, num_workers=num_workers):
+        with capture(enc) as raw:
+            cond, act = algo.policy.encode_latents(algo.map_tensor_to_device(data))
+        maps.append(tokens(enc, raw, len(cond)).half())
+        conds.append(cond.float())
+        steps.append(act[:, 0].float())
+    algo.policy.train(training)
+    return torch.cat(maps), torch.cat(conds), torch.cat(steps)
+
+
+def with_partners(algo, dataset):
+    """learn_one_task: proprio and step action of every frame of the task (the chains' intermediate frames) and a
+    partner frame of the same demo for every sample."""
+    from libero.lifelong.algos.seed_drift_er import WithPartner, step_actions
+    r, p = algo._image_dim(), algo._prop_dim()
+    algo.patch_cur_prop = algo._encode(dataset)[0][:, r:r + p]
+    algo.patch_cur_steps = step_actions(dataset).to(algo.cfg.device)
+    return WithPartner(dataset, algo.cfg.lifelong.patch_max_dt, signed=True)
+
+
+def begin(algo):
+    """Start of every task: the generator (first task) and its optimizer for the updates during the task."""
+    lc = algo.cfg.lifelong
+    assert lc.seed_selection == "paired" and not lc.member_encoder_grad and lc.seed_assign is None
+    assert lc.near_seed_reach is None and lc.latent_fraction == 1. and not lc.latent_pred_weight
+    get_model(algo)
+    algo.patch_opt = torch.optim.AdamW(algo.patch.parameters(), lr=lc.patch_lr, fused=True)
+    algo.patch_sr_y = None
+    algo.patch_losses = []
+
+
+@torch.no_grad()
+def setup(algo):
+    """Start of a task with old tasks: the seeds' maps through the encoder of now (eval) and self-replay targets of the
+    generator as it is now for every member within one hop of its seed (as AR-32's latent_pred_self_replay)."""
+    algo._setup_ar_tables()
+    enc = algo.policy.dp.obs_encoder
+    training = algo.policy.training
+    algo.policy.eval()
+    parts = []
+    for batch in algo.seed_batches:
+        with capture(enc) as raw:
+            z = algo.policy.encode_latents(batch)[0]
+        parts.append(tokens(enc, raw, len(z)).half())
+    algo.policy.train(training)
+    algo.patch_sr_maps, algo.patch_sr_emb = torch.cat(parts), enc.spatial_embedding.detach().clone()
+    a, x = algo.seed_g[algo.lat_seed], algo.old_base[algo.lat_task] + algo.lat_sample
+    algo.patch_sr_members = torch.nonzero((x - a).abs() <= HOP).squeeze(1)
+    ys = []
+    for m in algo.patch_sr_members.split(1024):
+        out = hop(algo.patch, algo.patch_sr_maps[algo.lat_seed[m]].float(), a[m], x[m], algo.old_prop, algo.old_steps)
+        ys.append(pool(out, algo.patch_sr_emb).half())
+    algo.patch_sr_y = torch.cat(ys)
+    print(f"[patch] task {algo.current_task}: {len(algo.patch_sr_y)} of {len(a)} members within {HOP} frames of their "
+          f"seed as self-replay targets, {len(algo.patch_sr_maps)} seeds")
+
+
+def replay(algo, maps, mem, emb):
+    """Latents of the members mem, chained from their seeds' maps of this step."""
+    a, x = algo.seed_g[algo.lat_seed[mem]], algo.old_base[algo.lat_task[mem]] + algo.lat_sample[mem]
+    return pool(chain(algo.patch, maps, a, x, algo.old_prop, algo.old_steps)[0], emb)
+
+
+def observe(algo, data):
+    """One policy step on the current batch, the raw seeds and one replayed member per seed, then one generator step."""
+    partner = algo.map_tensor_to_device(data.pop("partner"))
+    algo.n_steps += 1
+    p, dev, r = algo.policy, algo.cfg.device, algo._image_dim()
+    n_cur = len(data["actions"])
+    seeds = None
+    if algo.seed_loader is not None:
+        buf = next(algo.seed_loader)
+        seeds = (buf.pop("seed_index").to(dev), buf.pop("neighbor_index").to(dev),
+                 algo.map_tensor_to_device(buf.pop("neighbor_obs")))
+        data = merge_datas(data, buf)
+    data = algo.map_tensor_to_device(data)
+    algo.optimizer.zero_grad()
+    batch = p._dp_batch(data)
+    enc = p.dp.obs_encoder
+    with capture(enc) as raw:
+        cond = enc(p.dp.normalizer.normalize(batch["obs"]))
+    maps = tokens(enc, raw, len(cond)).detach().float()
+    emb = enc.spatial_embedding.detach()
+    global_cond, actions = cond, batch["action"]
+    if seeds is not None:
+        count = algo.seed_count[seeds[0]]
+        valid = count > 0
+        pick = (torch.rand(len(count), generator=algo.lat_gen, device=dev) * count.clamp(min=1)).long()
+        mem = algo.member_order[(algo.seed_start[seeds[0]] + pick)[valid]]
+        P = algo._prop_dim()
+        low = torch.cat([algo.lat_low[mem][:, :P], cond[n_cur:, r + P:][valid]], 1)
+        global_cond = torch.cat([cond, torch.cat([replay(algo, maps[n_cur:][valid], mem, emb), low], 1)])
+        actions = torch.cat([actions, algo.lat_actions[mem]])
+    loss = p.dp.compute_loss_from_global_cond(global_cond, p.dp.normalizer["action"].normalize(actions))
+    update(algo, data, maps, n_cur, partner, seeds, emb)
+    return algo._optimizer_step(loss, loss)
+
+
+def update(algo, data, maps, n_cur, partner, seeds, emb):
+    """One generator step: current-task pairs, raw seed pairs of the old tasks (both chained, the last hop trained) and
+    self-replay targets, equal weights. Targets: the partners through the encoder of now (train mode), no gradient."""
+    p, r = algo.policy, algo._image_dim()
+    groups = [partner["obs"]] + ([seeds[2]] if seeds is not None else [])
+    obs = {k: torch.cat([g[k] for g in groups]) for k in p.rgb_keys + p.low_dim_keys}
+    with torch.no_grad():
+        u = p._dp_batch({"obs": obs, "task_emb": data["task_emb"], "actions": data["actions"]})["obs"]
+        target = p.dp.obs_encoder(p.dp.normalizer.normalize(u))[:, :r].float()
+    a = partner["index"]
+    b = a + partner["dt"]
+    ok = b != a
+    track_scale(algo, target[:n_cur][ok])
+    terms = [pair_loss(algo, maps[:n_cur][ok], a[ok], b[ok], algo.patch_cur_prop, algo.patch_cur_steps,
+                       target[:n_cur][ok], emb)]
+    if seeds is not None:
+        a, b = algo.seed_g[seeds[0]], algo.seed_g[seeds[1]]
+        ok = a != b
+        terms.append(pair_loss(algo, maps[n_cur:][ok], a[ok], b[ok], algo.old_prop, algo.old_steps,
+                               target[n_cur:][ok], emb))
+        terms.append(self_replay_loss(algo, len(a)))
+    step(algo.patch, algo.patch_opt, sum(terms) / len(terms))
+    algo.patch_losses.append(torch.stack([t.detach() for t in terms]))
+    if algo.n_steps % 1000 == 0:
+        mean = torch.stack(algo.patch_losses).mean(0).tolist()
+        algo.patch_losses = []
+        names = ["current", "seed pairs", "self-replay"]
+        print(f"[patch] task {algo.current_task} step {algo.n_steps}: " +
+              ", ".join(f"{name} {v:.4f}" for name, v in zip(names, mean)), flush=True)
+
+
+def finish(algo, task_id, dataset):
+    """End of a task: the generator's fit on all frames of the finished task (maps and latents of the encoder of now),
+    half of every step on the self-replay targets of the old tasks, as AR-32's end-of-task training. Saved per task, a
+    resumed run reloads it."""
+    from libero.lifelong.algos.seed_drift_er import demo_and_time
+    lc, dev = algo.cfg.lifelong, algo.cfg.device
+    model = get_model(algo)
+    file = Path(algo.experiment_dir) / "seed_drift" / f"patch_task{task_id}.pt"
+    if file.exists():
+        model.load_state_dict(torch.load(file, map_location=dev, weights_only=True))
+        print(f"[patch] restored {file}")
+        return
+    algo._setup_ar_tables()
+    maps, cond, _ = encode(algo, dataset, algo.cfg.train.num_workers)
+    y = cond[:, :algo._image_dim()]
+    emb = algo.policy.dp.obs_encoder.spatial_embedding.detach()
+    demo, t = [v.to(dev) for v in demo_and_time(dataset)]
+    lo = -t.clamp(max=lc.patch_max_dt)
+    hi = (torch.bincount(demo)[demo] - 1 - t).clamp(max=lc.patch_max_dt)
+    frames = torch.nonzero(hi > lo).squeeze(1)
+    base = algo.old_base[task_id]
+    steps = lc.patch_end_steps
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-4, fused=True)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps, eta_min=3e-5)
+    g = torch.Generator(device=dev).manual_seed(algo.cfg.seed * 1000 + task_id)
+    old = algo.patch_sr_y is not None
+    print(f"[patch] task {task_id} end-of-task fit: {len(frames)} frames, self-replay "
+          f"{len(algo.patch_sr_y) if old else 0} targets, {steps} steps")
+    total = 0.
+    for i in range(steps):
+        s = frames[torch.randint(len(frames), (256,), device=dev, generator=g)]
+        k = lo[s] + (torch.rand(len(s), device=dev, generator=g) * (hi[s] - lo[s])).long()
+        x = s + k + (k >= 0).long()
+        track_scale(algo, y[x])
+        loss = pair_loss(algo, maps[s].float(), base + s, base + x, algo.old_prop, algo.old_steps, y[x], emb)
+        if old:
+            loss = 0.5 * (loss + self_replay_loss(algo, 256))
+        step(model, opt, loss)
+        schedule.step()
+        total += loss.item()
+        if (i + 1) % 2000 == 0:
+            print(f"[patch] task {task_id} end-of-task fit step {i + 1}/{steps}: loss {total / 2000:.4f}", flush=True)
+            total = 0.
+            if not torch.isfinite(loss):
+                raise ValueError("non-finite patch generator loss")
+    file.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), file.with_suffix(".tmp"))
+    file.with_suffix(".tmp").replace(file)
+    validate(algo, task_id)
+
+
+@torch.no_grad()
+def validate(algo, stage):
+    """Report only, on the held-out demos of every task so far: paired seeds as in training, every member chained from
+    its seed through the encoder of now; mean squared error of the replayed latent and of the seed's own latent to the
+    true one, in units of the true latents' per-dimension variance."""
+    from libero.lifelong.algos.seed_drift_er import demo_and_time, paired_seeds
+    r, p, dev = algo._image_dim(), algo._prop_dim(), algo.cfg.device
+    emb = algo.policy.dp.obs_encoder.spatial_embedding.detach()
+    for j, ds in enumerate(algo.val_datasets[:stage + 1]):
+        if ds is None:
+            continue
+        demo, t = demo_and_time(ds)
+        seeds, assign = paired_seeds(demo, t, max(2, (len(ds) + 99) // 100))
+        x = ((assign >= 0) & ~torch.isin(torch.arange(len(ds)), seeds)).nonzero().flatten()
+        a = seeds[assign[x]]
+        maps, cond, steps = encode(algo, ds, 0)
+        a, x = a.to(dev), x.to(dev)
+        out = torch.cat([chain(algo.patch, maps[aa].float(), aa, xx, cond[:, r:r + p], steps)[0]
+                         for aa, xx in zip(a.split(256), x.split(256))])
+        y, seed = cond[x, :r], cond[a, :r]
+        var = y.var(0, unbiased=False).mean()
+        far = (x - a).abs() > HOP
+        pred = (pool(out, emb) - y).square().mean(1) / var
+        copy = (seed - y).square().mean(1) / var
+        print(f"[patch-val] stage={stage} task={j} n={len(x)} copy={copy.mean().item():.4f} "
+              f"pred={pred.mean().item():.4f} pred_one_hop={pred[~far].mean().item():.4f} "
+              f"pred_chained={pred[far].mean().item() if far.any() else float('nan'):.4f}")

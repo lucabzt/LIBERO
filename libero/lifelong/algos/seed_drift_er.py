@@ -8,7 +8,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Subset
 
-from libero.lifelong.algos import world_replay
+from libero.lifelong.algos import patch_replay, world_replay
 from libero.lifelong.algos.base import Sequential
 from libero.lifelong.algos.er import ER, merge_datas
 from libero.lifelong.algos.offset_generator import (OffsetGenerator, ResMLP, SharedOffsetGenerator, flow_sample,
@@ -658,6 +658,7 @@ class SeedDriftER(ER):
         self.target_encoder = None
         self.latent_std = None
         self.sr_cond = self.sr_y = None
+        self.patch = self.patch_var = None  # drift_compensation=patch_grad (patch_replay.py)
 
     # ------------------------------------------------------------------ storage at the end of a task
     @torch.no_grad()
@@ -705,6 +706,8 @@ class SeedDriftER(ER):
             assert self.cfg.lifelong.drift_compensation == "world_grad"
             self.world_current_steps = step_actions(dataset).to(self.cfg.device)
             dataset = WithPartner(dataset, 64, signed=True)
+        if self.cfg.lifelong.drift_compensation == "patch_grad":
+            dataset = patch_replay.with_partners(self, dataset)
         if self._ar_len() > 0:
             # proprio of every frame and the action of every step, for the intermediate frames of the chains
             R, P = self._image_dim(), self._prop_dim()
@@ -838,6 +841,8 @@ class SeedDriftER(ER):
         self.store.append(entry)
         if self.cfg.lifelong.drift_compensation == "world_grad":
             world_replay.finish(self, task_id, dataset, demo_and_time)
+        if self.cfg.lifelong.drift_compensation == "patch_grad":
+            patch_replay.finish(self, task_id, dataset)
         if self._code_dim() > 0:
             demo, _ = demo_and_time(dataset)
             self.task_demo.append(demo.to(self.cfg.device))
@@ -964,6 +969,8 @@ class SeedDriftER(ER):
             if self.cfg.lifelong.get("latent_shape_idm_weight", 0.0) > 0:
                 self.optimizer.add_param_group({"params": self._get_idm_head().parameters()})
         self.seed_loader = None
+        if self.cfg.lifelong.drift_compensation == "patch_grad":
+            patch_replay.begin(self)
         if self.current_task <= 0:
             if self.cfg.lifelong.get("world_continuous"):
                 world_replay.begin(self)
@@ -999,6 +1006,8 @@ class SeedDriftER(ER):
             self._setup_ar_tables()
             if lc.get("latent_pred_pretrain_steps", 0) > 0 and task == self.cfg.get("pretrain_n_tasks", 0):
                 self._pretrain_latent_head()
+        if lc.drift_compensation == "patch_grad":
+            seed_ds = WithSeedPartner(seed_all, self._seed_partners())
         if self._flow() and lc.get("latent_pred_seed_pairs", False):
             if self._ar_len() > 0:
                 seed_ds = WithSeedPartner(seed_all, self._seed_partners())
@@ -1030,7 +1039,7 @@ class SeedDriftER(ER):
             nonseed = self._nonseed(e).to(dev)
             img = e["cond"][:, :R]
             s_img = img[e["seeds"]]
-            if lc.drift_compensation == "world_grad":
+            if lc.drift_compensation in ("world_grad", "patch_grad"):
                 off.append(img.new_empty((int(nonseed.sum()), 0)))
             else:
                 off.append((img - s_img[e["assign"]])[nonseed])
@@ -1088,6 +1097,8 @@ class SeedDriftER(ER):
             print(f"[info] SeedDriftER generator storage: {gen_b / 1e6:.1f} MB generators + {side} B/sample "
                   f"side info, total {self.replay_cost['buffer_bytes_generator'] / 1e6:.1f} MB")
         self._print_storage_fp16(n_seed, n_lat)
+        if lc.drift_compensation == "patch_grad":
+            patch_replay.setup(self)
         if lc.get("world_continuous"):
             world_replay.begin(self)
         n_save = self.cfg.lifelong.get("gen_save_samples", 0)
@@ -1191,6 +1202,9 @@ class SeedDriftER(ER):
             total = n_seed * lat16 + n_lat * side16 + head
             raw, _ = self._bytes_per_sample()
             self.replay_cost["world_raw_seed_fp16_bytes"] = int(n_seed * raw + n_lat * side16 + head)
+        elif mode == "patch_grad":
+            head = 2 * sum(v.numel() for v in self.patch.state_dict().values())
+            total = n_seed * lat16 + n_lat * side16 + head
         elif mode == "noise_grad":
             head, total = 0, n_seed * lat16 + n_lat * (side16 + 2)
         elif mode == "lerp_grad":
@@ -2035,6 +2049,8 @@ class SeedDriftER(ER):
         return logged_loss.item()
 
     def observe(self, data):
+        if self.cfg.lifelong.drift_compensation == "patch_grad":
+            return patch_replay.observe(self, data)
         if self.cfg.lifelong.get("world_continuous"):
             partner = data.pop("partner")
             logged = self._observe_policy(data)

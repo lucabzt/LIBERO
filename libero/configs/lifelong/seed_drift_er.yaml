@@ -200,3 +200,12 @@ world_continuous_lr: 0.0001
 # Positive values: the output is coefficients in an orthonormal basis of the normalized displacements that grows by
 # this many directions per task (as latent_pred_basis_new); 0 is the full visual output.
 world_basis_new: 0
+
+# drift_compensation=patch_grad (patch_replay.py): the generator predicts the encoder's feature maps before the spatial
+# averaging, hops of at most 32 frames chained from the seed (AR-32's regime). Transformer width / depth, current-task
+# partners up to patch_max_dt frames away, end-of-task fit steps, learning rate of the updates during a task.
+patch_width: 256
+patch_depth: 4
+patch_max_dt: 128
+patch_end_steps: 20000
+patch_lr: 0.0001
