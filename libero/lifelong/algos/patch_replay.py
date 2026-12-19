@@ -281,6 +281,12 @@ def finish(algo, task_id, dataset):
         print(f"[patch] restored {file}")
         return
     algo._setup_ar_tables()
+    if task_id:
+        validate(algo, task_id, "adapted")
+    pairs = None
+    if task_id and lc.patch_end_old == "now":
+        setup(algo)
+        pairs = seed_pairs(algo)
     maps, cond, _ = encode(algo, dataset, algo.cfg.train.num_workers)
     y = cond[:, :algo._image_dim()]
     emb = algo.policy.dp.obs_encoder.spatial_embedding.detach()
@@ -303,7 +309,13 @@ def finish(algo, task_id, dataset):
         x = s + k + (k >= 0).long()
         track_scale(algo, y[x])
         loss = pair_loss(algo, maps[s].float(), base + s, base + x, algo.old_prop, algo.old_steps, y[x], emb)
-        if old:
+        if pairs is not None:
+            k = torch.randint(len(pairs[0]), (128,), device=dev, generator=g)
+            a, b = pairs[0][k], pairs[1][k]
+            seed_loss = pair_loss(algo, algo.patch_sr_maps[a].float(), algo.seed_g[a], algo.seed_g[b], algo.old_prop,
+                                  algo.old_steps, pool(algo.patch_sr_maps[b].float(), emb), emb)
+            loss = 0.5 * loss + 0.25 * self_replay_loss(algo, 256) + 0.25 * seed_loss
+        elif old:
             loss = 0.5 * (loss + self_replay_loss(algo, 256))
         step(model, opt, loss)
         schedule.step()
@@ -319,8 +331,18 @@ def finish(algo, task_id, dataset):
     validate(algo, task_id)
 
 
+def seed_pairs(algo):
+    """Every ordered pair of old-task seeds of the same demo, as indices into the old tasks' seeds (the finished task's
+    seeds come last in the store and are left out)."""
+    partners = algo._seed_partners()[:len(algo.patch_sr_maps)]
+    a = [i for i, p in enumerate(partners) for _ in p]
+    b = [j for p in partners for j in p]
+    dev = algo.cfg.device
+    return torch.tensor(a, device=dev), torch.tensor(b, device=dev)
+
+
 @torch.no_grad()
-def validate(algo, stage):
+def validate(algo, stage, label="final"):
     """Report only, on the held-out demos of every task so far: paired seeds as in training, every member chained from
     its seed through the encoder of now; mean squared error of the replayed latent and of the seed's own latent to the
     true one, in units of the true latents' per-dimension variance."""
@@ -343,6 +365,6 @@ def validate(algo, stage):
         far = (x - a).abs() > HOP
         pred = (pool(out, emb) - y).square().mean(1) / var
         copy = (seed - y).square().mean(1) / var
-        print(f"[patch-val] stage={stage} task={j} n={len(x)} copy={copy.mean().item():.4f} "
+        print(f"[patch-val] stage={stage} task={j} model={label} n={len(x)} copy={copy.mean().item():.4f} "
               f"pred={pred.mean().item():.4f} pred_one_hop={pred[~far].mean().item():.4f} "
               f"pred_chained={pred[far].mean().item() if far.any() else float('nan'):.4f}")

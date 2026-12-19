@@ -209,3 +209,7 @@ patch_depth: 4
 patch_max_dt: 128
 patch_end_steps: 20000
 patch_lr: 0.0001
+# old tasks in the end-of-task fit: start = self-replay targets drawn at the start of the task (AR-32); now = targets
+# redrawn from the adapted generator on the seeds encoded at the end of the task, plus the raw seed pairs encoded then
+# (as world_grad's end-of-task fit), weights 0.5 current / 0.25 self-replay / 0.25 seed pairs
+patch_end_old: start
