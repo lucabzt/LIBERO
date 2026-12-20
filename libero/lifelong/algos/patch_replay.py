@@ -45,6 +45,22 @@ class QKNormBlock(Block):
         return h + self.ff(h)
 
 
+def keep_largest(residual, keep, frames, positions):
+    """lifelong.patch_keep_positions: in every frame of the first camera (agentview) only the `keep` map positions with
+    the largest predicted change keep their residual, the others stay the seed's map exactly; the wrist camera, which
+    moves with the gripper, is not gated. The layout then comes from a real frame through the encoder of now, and the
+    generator's averaging only reaches the positions where something moves (experiments/2026-12-20_replay_metric_check,
+    idea B; experiments/2026-12-20_input_reliance: generated latents were told from real ones by their averaging)."""
+    if not keep:
+        return residual
+    b, n, c = residual.shape
+    first = frames * positions
+    scene = residual[:, :first].reshape(b, frames, positions, c)
+    top = scene.norm(dim=-1).topk(keep, dim=2).indices
+    mask = torch.zeros(scene.shape[:3], device=residual.device, dtype=residual.dtype).scatter(2, top, 1.0)
+    return torch.cat([(scene * mask[..., None]).reshape(b, first, c), residual[:, first:]], 1)
+
+
 class PatchPredictor(nn.Module):
     """Map tokens of the start frame and motion tokens through a transformer, a residual on every map token."""
 
@@ -67,7 +83,7 @@ class PatchPredictor(nn.Module):
         chunks = a.reshape(b, MOTION_TOKENS, -1)
         motion = self.motion(torch.cat([chunks, total[:, None].expand(-1, MOTION_TOKENS, -1)], 2))
         h = torch.cat([self.inp(maps), motion], 1) + self.pos
-        return maps + self.out(self.blocks(h)[:, :n])
+        return maps + keep_largest(self.out(self.blocks(h)[:, :n]), *self.gate)
 
 
 class PatchMLP(nn.Module):
@@ -90,7 +106,8 @@ class PatchMLP(nn.Module):
         sign = dt.sign().float()[:, None]
         motion = torch.cat([a.flatten(1), a.sum(1) * sign / 12, sign, dt.abs().float()[:, None] / HOP, prop_start,
                             prop_end], 1)
-        return maps + self.decode(self.net(self.encode(maps).flatten(1), motion).view(b, n, -1))
+        residual = self.decode(self.net(self.encode(maps).flatten(1), motion).view(b, n, -1))
+        return maps + keep_largest(residual, *self.gate)
 
 
 @contextmanager
@@ -178,6 +195,10 @@ def get_model(algo):
         else:
             model = PatchPredictor(n, channels, algo._prop_dim(), lc.patch_width, lc.patch_depth)
             shape = f"transformer width {lc.patch_width}, depth {lc.patch_depth}"
+        keep = lc.get("patch_keep_positions", 0)
+        model.gate = (keep, algo.policy.n_obs_steps, positions)
+        if keep:
+            shape += f", residual on {keep} of {positions} agentview positions per frame"
         algo.patch = model.to(algo.cfg.device)
         print(f"[patch] generator: {n} map tokens of {channels} channels, {shape}, "
               f"{sum(p.numel() for p in algo.patch.parameters()) / 1e6:.2f} M parameters")
