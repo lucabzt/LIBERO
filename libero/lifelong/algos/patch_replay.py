@@ -11,6 +11,7 @@ old tasks and self-replay targets drawn at the start of the task, equal weights.
 on the averaged latent (no flow, no PCA basis), own optimizer, targets from the encoder of now without gradient (the
 encoder gets none from the generator, so no EMA target is needed).
 """
+import math
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -96,6 +97,9 @@ def chain(model, maps, a, b, prop, steps, last=False):
 
 
 def track_scale(algo, target):
+    # the last batch of an epoch can hold one sample (Spatial task 5: 5249 = 164 x 32 + 1), whose variance is NaN
+    if len(target) < 2:
+        return
     v = target.detach().var(0).mean()
     algo.patch_var = v if algo.patch_var is None else 0.99 * algo.patch_var + 0.01 * v
 
@@ -263,6 +267,8 @@ def update(algo, data, maps, n_cur, partner, seeds, emb):
     if algo.n_steps % 1000 == 0:
         mean = torch.stack(algo.patch_losses).mean(0).tolist()
         algo.patch_losses = []
+        if not all(map(math.isfinite, mean)):
+            raise ValueError(f"non-finite patch generator loss in task {algo.current_task}: {mean}")
         names = ["current", "seed pairs", "self-replay"]
         print(f"[patch] task {algo.current_task} step {algo.n_steps}: " +
               ", ".join(f"{name} {v:.4f}" for name, v in zip(names, mean)), flush=True)
