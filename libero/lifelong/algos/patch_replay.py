@@ -172,7 +172,7 @@ def get_model(algo):
         lc, enc = algo.cfg.lifelong, algo.policy.dp.obs_encoder
         positions, channels = enc.spatial_embedding.shape
         n = len(enc.rgb_keys) * algo.policy.n_obs_steps * positions
-        if lc.patch_head == "mlp":
+        if lc.get("patch_head", "transformer") == "mlp":  # runs from before patch_head have the transformer
             model = PatchMLP(n, channels, algo._prop_dim(), lc.patch_mlp_code, lc.patch_mlp_width)
             shape = f"MLP width {lc.patch_mlp_width}, token code {lc.patch_mlp_code}"
         else:
