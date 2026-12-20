@@ -17,6 +17,7 @@ from pathlib import Path
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 from torch.utils.data import DataLoader
 
 from libero.lifelong.algos.er import merge_datas
@@ -24,6 +25,23 @@ from libero.lifelong.algos.latent_world import Block, path
 
 HOP = 32
 MOTION_TOKENS = 8
+
+
+class QKNormBlock(Block):
+    """latent_world.Block with queries and keys normalized per head. Without it the attention logits of a generator
+    trained over many tasks grew without bound (ss10p_patch: the qkv biases x 10-30 by task 5, the last block's qkv
+    weights x 14 within task 5's end-of-task fit, its loss rising from then on)."""
+
+    def __init__(self, d):
+        super().__init__(d)
+        self.q_norm, self.k_norm = nn.LayerNorm(64), nn.LayerNorm(64)
+
+    def forward(self, h):
+        b, n, d = h.shape
+        q, k, v = self.qkv(self.norm(h)).view(b, n, 3, d // 64, 64).permute(2, 0, 3, 1, 4).unbind()
+        y = F.scaled_dot_product_attention(self.q_norm(q), self.k_norm(k), v)
+        h = h + self.out(y.transpose(1, 2).reshape(b, n, d))
+        return h + self.ff(h)
 
 
 class PatchPredictor(nn.Module):
@@ -34,7 +52,7 @@ class PatchPredictor(nn.Module):
         self.inp = nn.Linear(channels, d)
         self.motion = nn.Linear(HOP // MOTION_TOKENS * 7 + 7 + 2 + 2 * prop_dim, d)
         self.pos = nn.Parameter(torch.randn(1, n_tokens + MOTION_TOKENS, d) * 0.02)
-        self.blocks = nn.Sequential(*[Block(d) for _ in range(depth)])
+        self.blocks = nn.Sequential(*[QKNormBlock(d) for _ in range(depth)])
         self.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, channels))
         nn.init.zeros_(self.out[1].weight)
         nn.init.zeros_(self.out[1].bias)
