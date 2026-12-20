@@ -254,6 +254,34 @@ def replay(algo, maps, mem, emb):
     return pool(chain(algo.patch, maps, a, x, algo.old_prop, algo.old_steps)[0], emb)
 
 
+@torch.no_grad()
+def current_generated(algo, data, batch, cond, partner, n_cur, emb):
+    """lifelong.patch_current_generated: a share of the current samples once more as generated latents, chained from
+    their partner frame's maps (encoder of now, train mode, as the old tasks' seeds) to the sample, with the sample's
+    proprio, instruction and actions. Being generated then no longer marks a sample as an old task's, so the policy
+    cannot tell tasks with the same scene apart by it (experiments/2026-12-20_input_reliance: ss10p_patch_mlp took task
+    9's bowl on real task-7 starts but not on generated ones). Returns (rows of global_cond, actions) or None."""
+    k = int(round(algo.cfg.lifelong.get("patch_current_generated", 0.0) * n_cur))
+    sel = torch.nonzero(partner["dt"] != 0).squeeze(1)[:k]
+    if len(sel) == 0:
+        return None
+    p, r = algo.policy, algo._image_dim()
+    enc = p.dp.obs_encoder
+    obs = {key: partner["obs"][key][sel] for key in p.rgb_keys + p.low_dim_keys}
+    u = p._dp_batch({"obs": obs, "task_emb": data["task_emb"][:n_cur][sel],
+                     "actions": data["actions"][:n_cur][sel]})["obs"]
+    with capture(enc) as raw:
+        z = enc(p.dp.normalizer.normalize(u))
+    maps = tokens(enc, raw, len(z)).float()
+    x = partner["index"][sel]
+    generated = pool(chain(algo.patch, maps, x + partner["dt"][sel], x, algo.patch_cur_prop, algo.patch_cur_steps)[0],
+                     emb)
+    if algo.n_steps == 1:
+        print(f"[patch] task {algo.current_task}: {len(sel)} of {n_cur} current samples per step also as generated "
+              f"latents (from a partner up to {algo.cfg.lifelong.patch_max_dt} frames away)", flush=True)
+    return torch.cat([generated, cond[:n_cur][sel, r:]], 1), batch["action"][:n_cur][sel]
+
+
 def observe(algo, data):
     """One policy step on the current batch, the raw seeds and one replayed member per seed, then one generator step."""
     partner = algo.map_tensor_to_device(data.pop("partner"))
@@ -284,6 +312,10 @@ def observe(algo, data):
         low = torch.cat([algo.lat_low[mem][:, :P], cond[n_cur:, r + P:][valid]], 1)
         global_cond = torch.cat([cond, torch.cat([replay(algo, maps[n_cur:][valid], mem, emb), low], 1)])
         actions = torch.cat([actions, algo.lat_actions[mem]])
+    extra = current_generated(algo, data, batch, cond, partner, n_cur, emb)
+    if extra is not None:
+        global_cond = torch.cat([global_cond, extra[0]])
+        actions = torch.cat([actions, extra[1]])
     loss = p.dp.compute_loss_from_global_cond(global_cond, p.dp.normalizer["action"].normalize(actions))
     update(algo, data, maps, n_cur, partner, seeds, emb)
     return algo._optimizer_step(loss, loss)
