@@ -22,6 +22,7 @@ from torch.utils.data import DataLoader
 
 from libero.lifelong.algos.er import merge_datas
 from libero.lifelong.algos.latent_world import Block, path
+from libero.lifelong.algos.offset_generator import ResMLP
 
 HOP = 32
 MOTION_TOKENS = 8
@@ -67,6 +68,29 @@ class PatchPredictor(nn.Module):
         motion = self.motion(torch.cat([chunks, total[:, None].expand(-1, MOTION_TOKENS, -1)], 2))
         h = torch.cat([self.inp(maps), motion], 1) + self.pos
         return maps + self.out(self.blocks(h)[:, :n])
+
+
+class PatchMLP(nn.Module):
+    """lifelong.patch_head=mlp: AR-32's ResMLP over all map tokens at once. Every token through a shared linear code,
+    the codes of all tokens and the motion (the hop's whole action path, signed sum, |dt|, proprio of start and end)
+    flattened into the MLP, its output decoded per token by a shared linear map into a residual (zero at the start)."""
+
+    def __init__(self, n_tokens, channels, prop_dim, code, width):
+        super().__init__()
+        self.encode = nn.Linear(channels, code)
+        self.net = ResMLP(n_tokens * code, HOP * 7 + 7 + 2 + 2 * prop_dim, n_tokens * code, width)
+        self.decode = nn.Linear(code, channels)
+        nn.init.zeros_(self.decode.weight)
+        nn.init.zeros_(self.decode.bias)
+        self.register_buffer("gain", torch.tensor([1., 1., 1., 6., 6., 6., 1.]))
+
+    def forward(self, maps, actions, dt, prop_start, prop_end):
+        b, n = maps.shape[:2]
+        a = actions * self.gain
+        sign = dt.sign().float()[:, None]
+        motion = torch.cat([a.flatten(1), a.sum(1) * sign / 12, sign, dt.abs().float()[:, None] / HOP, prop_start,
+                            prop_end], 1)
+        return maps + self.decode(self.net(self.encode(maps).flatten(1), motion).view(b, n, -1))
 
 
 @contextmanager
@@ -148,8 +172,14 @@ def get_model(algo):
         lc, enc = algo.cfg.lifelong, algo.policy.dp.obs_encoder
         positions, channels = enc.spatial_embedding.shape
         n = len(enc.rgb_keys) * algo.policy.n_obs_steps * positions
-        algo.patch = PatchPredictor(n, channels, algo._prop_dim(), lc.patch_width, lc.patch_depth).to(algo.cfg.device)
-        print(f"[patch] generator: {n} map tokens of {channels} channels, width {lc.patch_width}, depth {lc.patch_depth}, "
+        if lc.patch_head == "mlp":
+            model = PatchMLP(n, channels, algo._prop_dim(), lc.patch_mlp_code, lc.patch_mlp_width)
+            shape = f"MLP width {lc.patch_mlp_width}, token code {lc.patch_mlp_code}"
+        else:
+            model = PatchPredictor(n, channels, algo._prop_dim(), lc.patch_width, lc.patch_depth)
+            shape = f"transformer width {lc.patch_width}, depth {lc.patch_depth}"
+        algo.patch = model.to(algo.cfg.device)
+        print(f"[patch] generator: {n} map tokens of {channels} channels, {shape}, "
               f"{sum(p.numel() for p in algo.patch.parameters()) / 1e6:.2f} M parameters")
     return algo.patch
 
@@ -293,18 +323,29 @@ def update(algo, data, maps, n_cur, partner, seeds, emb):
 
 
 def finish(algo, task_id, dataset):
-    """End of a task: the generator's fit on all frames of the finished task (maps and latents of the encoder of now),
-    half of every step on the self-replay targets of the old tasks, as AR-32's end-of-task training. Saved per task, a
-    resumed run reloads it."""
-    from libero.lifelong.algos.seed_drift_er import demo_and_time
-    lc, dev = algo.cfg.lifelong, algo.cfg.device
+    """End of a task: the end-of-task fit (lifelong.patch_end_steps > 0; 0: the generator learns only during the task),
+    then the generator is saved per task (a resumed run reloads it) and validated."""
     model = get_model(algo)
     file = Path(algo.experiment_dir) / "seed_drift" / f"patch_task{task_id}.pt"
     if file.exists():
-        model.load_state_dict(torch.load(file, map_location=dev, weights_only=True))
+        model.load_state_dict(torch.load(file, map_location=algo.cfg.device, weights_only=True))
         print(f"[patch] restored {file}")
         return
     algo._setup_ar_tables()
+    if algo.cfg.lifelong.patch_end_steps:
+        fit(algo, task_id, dataset)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), file.with_suffix(".tmp"))
+    file.with_suffix(".tmp").replace(file)
+    validate(algo, task_id)
+
+
+def fit(algo, task_id, dataset):
+    """The generator's fit on all frames of the finished task (maps and latents of the encoder of now), half of every
+    step on the self-replay targets of the old tasks, as AR-32's end-of-task training."""
+    from libero.lifelong.algos.seed_drift_er import demo_and_time
+    lc, dev = algo.cfg.lifelong, algo.cfg.device
+    model = algo.patch
     if task_id:
         validate(algo, task_id, "adapted")
     pairs = None
@@ -349,10 +390,6 @@ def finish(algo, task_id, dataset):
             total = 0.
             if not torch.isfinite(loss):
                 raise ValueError("non-finite patch generator loss")
-    file.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(model.state_dict(), file.with_suffix(".tmp"))
-    file.with_suffix(".tmp").replace(file)
-    validate(algo, task_id)
 
 
 def seed_pairs(algo):

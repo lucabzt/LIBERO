@@ -203,11 +203,16 @@ world_basis_new: 0
 
 # drift_compensation=patch_grad (patch_replay.py): the generator predicts the encoder's feature maps before the spatial
 # averaging, hops of at most 32 frames chained from the seed (AR-32's regime). Transformer width / depth, current-task
-# partners up to patch_max_dt frames away, end-of-task fit steps, learning rate of the updates during a task.
+# partners up to patch_max_dt frames away, end-of-task fit steps (0: the generator learns only during the task),
+# learning rate of the updates during a task.
 patch_width: 256
 patch_depth: 4
 patch_max_dt: 128
 patch_end_steps: 20000
+# transformer | mlp (AR-32's ResMLP over the flattened per-token codes, width patch_mlp_width, code patch_mlp_code)
+patch_head: transformer
+patch_mlp_width: 1024
+patch_mlp_code: 64
 patch_lr: 0.0001
 # old tasks in the end-of-task fit: start = self-replay targets drawn at the start of the task (AR-32); now = targets
 # redrawn from the adapted generator on the seeds encoded at the end of the task, plus the raw seed pairs encoded then
