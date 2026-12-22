@@ -485,7 +485,7 @@ class BasisFlowHead(FlowOffsetHead):
     offsets outside its current span; earlier directions never change, so every task keeps its coordinates and all
     tasks share them. Room for k_max directions, the unused ones masked out. Same interface as FlowOffsetHead: loss and
     sample take and return offsets in latent space. The 2048-d default latent needs a bottleneck (raw offsets 1.43 of
-    the seed distance, one PCA basis 0.56; experiments/2026-11-27_generator_context_study pca_study.py), and a basis fit
+    the seed distance, one PCA basis 0.56; experiments/04_flow_generator_softmax_encoder/2026-11-27_generator_context_study pca_study.py), and a basis fit
     on the first task alone loses ~70% of later tasks' offsets.
     """
 
@@ -541,7 +541,7 @@ class BridgeHead(nn.Module):
     lifelong.bridge: the latent of a frame x between two raw seeds e1 < e2 of its demo as the interpolation of the two
     seed latents plus a correction (coordinates in the flow head's offset basis), from a transformer over the steps
     e1 -> x and x -> e2 (action, proprio of the step's frame and of the next) queried by both seed latents, the frame's
-    proprio, its position tau and the gap. Offline (experiments/2026-12-13_spatial_ar_forgetting, two_kin_study.py) the
+    proprio, its position tau and the gap. Offline (experiments/05_ar_latent_dynamics/2026-12-13_spatial_ar_forgetting, two_kin_study.py) the
     best replay after the encoder moved: 0.82 vs 1.00 for the interpolation alone, one-seed models ~1.0-1.1.
     """
 
@@ -645,7 +645,7 @@ class SeedDriftER(ER):
     proprio of s and x, the action chunk of s up to x and dt (no task embedding), target F(x) without gradient, both
     encoded without augmentation; the loss reaches the encoder through F(s). Tests whether an encoder trained to make
     its latents predictable from the motion lets an offset predictor transfer to old tasks
-    (experiments/2026-11-23_latent_predictor). The head is not used for replay.
+    (experiments/04_flow_generator_softmax_encoder/2026-11-23_latent_predictor). The head is not used for replay.
     lifelong.latent_pred_head=flow: the head is a conditional flow (FlowOffsetHead) of the offset given F(s), proprio of s
     and x, the full action path between them and the signed steps (latent_pred_signed: partners before and after s).
     Extra flow targets on old tasks: latent_pred_seed_pairs (neighbouring raw seeds of a demo, both encoded now) and
@@ -736,7 +736,7 @@ class SeedDriftER(ER):
             self.cur_steps = step_actions(dataset).to(self.cfg.device)
             if self._code_dim() > 0:
                 # a learned code per demo (auto-decoder as DeepSDF / GLO), stored at the end of the task: the offline
-                # study experiments/2026-11-27_generator_context_study (width 1024, 100k steps: 0.37 -> 0.27 rel. error)
+                # study experiments/04_flow_generator_softmax_encoder/2026-11-27_generator_context_study (width 1024, 100k steps: 0.37 -> 0.27 rel. error)
                 assert int(self.cfg.get("pretrain_n_tasks", 0) or 0) == 0, "[error] latent_pred_code_dim without pretraining"
                 demo, _ = demo_and_time(dataset)
                 self.cur_demo = demo.to(self.cfg.device)
@@ -836,7 +836,7 @@ class SeedDriftER(ER):
             reach = self.cfg.lifelong.get("near_seed_reach", None)
             if reach is not None:
                 # frames close to a raw seed in latent space replay that seed's fresh latent (+ noise), whatever their
-                # demo (experiments/2026-12-13_spatial_ar_forgetting: there the AR chain is far worse than the seed)
+                # demo (experiments/05_ar_latent_dynamics/2026-12-13_spatial_ar_forgetting: there the AR chain is far worse than the seed)
                 d, nearest = torch.cdist(X, X[seeds]).min(1)
                 not_seed = torch.ones(len(X), dtype=torch.bool, device=X.device)
                 not_seed[seeds] = False
@@ -1208,7 +1208,7 @@ class SeedDriftER(ER):
         """
         Storage of the replayed memory in fp16, seeds counted as latent samples (frozen encoder): latent replay stores
         image latent + proprio + action chunk per sample, pred_grad / noise_grad proprio + action chunk per member (+ the
-        offset norm for noise_grad) and pred_grad the flow head (experiments/2026-11-27_generator_vs_latent_equal_storage).
+        offset norm for noise_grad) and pred_grad the flow head (experiments/04_flow_generator_softmax_encoder/2026-11-27_generator_vs_latent_equal_storage).
         """
         R, P = self._image_dim(), self._prop_dim()
         n_act = self.policy.horizon * self.cfg.shape_meta.ac_dim
@@ -1361,7 +1361,7 @@ class SeedDriftER(ER):
         lifelong.seed_distill_weight: the raw seeds of this step through the encoder again without augmentation (eval
         transforms, as their stored latents; with gradient), pulled toward their latents F_j(s) stored at the end of
         their task, relative to the stored seeds' mean per-dimension variance. Less encoder drift where the old tasks
-        live keeps their stored offsets valid (experiments/2026-11-23_spatial_drift).
+        live keeps their stored offsets valid (experiments/04_flow_generator_softmax_encoder/2026-11-23_spatial_drift).
         """
         enc = self.policy.dp.obs_encoder
         enc.eval()
@@ -1478,7 +1478,7 @@ class SeedDriftER(ER):
         Head-only training of the flow head (batch 256, own Adam) on all frames of the stored tasks `tasks`: partners up
         to latent_pred_max_dt steps before / after in the demo, AR-chained and trained on the last step as the
         current-task loss; with self-replay targets of older tasks (self.sr_cond) half of every step on those
-        (lifelong.latent_pred_end_steps; the offline study experiments/2026-11-27_generator_context_study found the head
+        (lifelong.latent_pred_end_steps; the offline study experiments/04_flow_generator_softmax_encoder/2026-11-27_generator_context_study found the head
         undertrained: 100k instead of 20k steps nearly halved its error).
         """
         self._setup_ar_tables()
@@ -1880,7 +1880,7 @@ class SeedDriftER(ER):
         """
         Diagnostic only (raw frames of non-seed members, not replayed): error of the nearest seed, the interpolation and
         the bridge on the bracketed members of every task so far, through the encoder of now, relative to the members'
-        latent variance (as experiments/2026-12-13_spatial_ar_forgetting two_kin_study.py).
+        latent variance (as experiments/05_ar_latent_dynamics/2026-12-13_spatial_ar_forgetting two_kin_study.py).
         """
         R, V = self._image_dim(), self.latent_head.V[:self.bridge_k]
         bridge = self._get_bridge().eval()

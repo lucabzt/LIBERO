@@ -7,7 +7,7 @@ PCA space of the task's offsets d(x) = F_j(x) - F_j(s(x)).
                              are stored per sample and used as replay labels / condition
   joint (joint=True):        samples [d, action, proprio] ~ G(. | F_j(s), dt(x)); nothing stored per sample
                              (a temporal-seed sample is named by its seed and dt)
-Offline study: experiments/2026-11-21_offset_generator_study (gen_study.py, same model).
+Offline study: experiments/03_old_space_generator/2026-11-21_offset_generator_study (gen_study.py, same model).
 SharedOffsetGenerator: one conditional generator for all past tasks, trained continually (shared_study.py).
 """
 import math
@@ -25,7 +25,7 @@ def smooth_action_chunks(a, keep):
     """
     Action chunks (B, T, 7) with the arm dims low-passed along the chunk (first `keep` DCT coefficients) and the
     gripper snapped to +-1. Generated chunks carry independent noise per timestep and a blurred gripper command
-    (experiments/2026-11-21_generator_failure); recorded chunks are smooth and their gripper is +-1.
+    (experiments/03_old_space_generator/2026-11-21_generator_failure); recorded chunks are smooth and their gripper is +-1.
     """
     T = a.shape[1]
     t = torch.arange(T, device=a.device, dtype=a.dtype)
@@ -168,7 +168,7 @@ class SharedOffsetGenerator(nn.Module):
     per-task whitened PCA bases (fit when the task ends, 2 * n_pca * R bytes each), or with n_pca=0 directly in the
     offset space, standardized per dimension with the first task's statistics (no bases; works for small latents such
     as the 256-d spatial softmax one, not for 2048-d); the condition carries the task embedding.
-    Offline: experiments/2026-11-21_offset_generator_study/shared_study.py --continual (--pca_per_task | --pca 0).
+    Offline: experiments/03_old_space_generator/2026-11-21_offset_generator_study/shared_study.py --continual (--pca_per_task | --pca 0).
     """
 
     def __init__(self, R, d_cond_rest, n_pca, width, d_seed=256):

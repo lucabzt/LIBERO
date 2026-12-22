@@ -85,13 +85,13 @@ cross_demo_offsets: noise
 # frames whose stored latent is within near_seed_reach x the median nearest-seed distance of a raw seed (any demo, decided
 # at the task end) replay that seed's fresh latent + near_seed_offsets (noise: a random direction of their stored offset's
 # norm | seed: offset 0) instead of an AR chain; also covers such frames of seedless demos. null: off
-# (experiments/2026-12-13_spatial_ar_forgetting near-seed calibration: noise beats AR up to 0.75, the seed alone up to 1.0)
+# (experiments/05_ar_latent_dynamics/2026-12-13_spatial_ar_forgetting near-seed calibration: noise beats AR up to 0.75, the seed alone up to 1.0)
 near_seed_reach: null
 near_seed_offsets: noise
 # drift_compensation=pred_grad, paired seeds, AR chain: members between the two seeds of their demo (at most bridge_side
 # steps from each) replay the interpolation of both seeds' current latents plus a correction from a transformer over the
 # actions / proprio of the steps to each seed (BridgeHead, fit at every task end for bridge_steps on the finished task,
-# with self-replay of the old ones); the rest keeps the AR chain (experiments/2026-12-13_spatial_ar_forgetting two_kin)
+# with self-replay of the old ones); the rest keeps the AR chain (experiments/05_ar_latent_dynamics/2026-12-13_spatial_ar_forgetting two_kin)
 bridge: false
 bridge_steps: 20000
 bridge_side: 128
@@ -148,7 +148,7 @@ latent_pred_ar_len: 0
 # Euler steps when sampling offsets from the flow head (drift_compensation=pred_grad, self-replay)
 latent_pred_sample_steps: 10
 # false: the flow head reads detached latents (current- and old-task terms), a pure generator that does not shape the
-# encoder (the flow-shaped encoder was jittery and the newest tasks weak, experiments/2026-11-26_newest_task_plasticity)
+# encoder (the flow-shaped encoder was jittery and the newest tasks weak, experiments/04_flow_generator_softmax_encoder/2026-11-26_newest_task_plasticity)
 latent_pred_encoder_grad: true
 # false: a replayed member's latent (its seed's fresh latent + offset) carries no gradient into the encoder, so the
 # encoder learns old tasks only from the raw seeds with their own actions, as with oracle_grad; true: the seed frame is

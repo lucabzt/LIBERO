@@ -1,7 +1,7 @@
 """
 drift_compensation=patch_grad: the generator works on the policy encoder's feature maps before their spatial averaging
 (one token per camera, frame and map position, as the patch tokens of JEPA-style world models); the replayed latent is
-its output averaged with the encoder's spatial embedding. Offline (experiments/2026-12-19_patch_generator_check) this
+its output averaged with the encoder's spatial embedding. Offline (experiments/07_patch_generator/2026-12-19_patch_generator_check) this
 representation lost clearly less under encoder drift than the averaged latent.
 
 AR-32's regime (run_ss10p_ar32_det.sh): hops of at most HOP frames chained from the seed, trained on the last hop of
@@ -49,8 +49,8 @@ def keep_largest(residual, keep, frames, positions):
     """lifelong.patch_keep_positions: in every frame of the first camera (agentview) only the `keep` map positions with
     the largest predicted change keep their residual, the others stay the seed's map exactly; the wrist camera, which
     moves with the gripper, is not gated. The layout then comes from a real frame through the encoder of now, and the
-    generator's averaging only reaches the positions where something moves (experiments/2026-12-20_replay_metric_check,
-    idea B; experiments/2026-12-20_input_reliance: generated latents were told from real ones by their averaging)."""
+    generator's averaging only reaches the positions where something moves (experiments/09_cross_run_diagnosis/2026-12-20_replay_metric_check,
+    idea B; experiments/09_cross_run_diagnosis/2026-12-20_input_reliance: generated latents were told from real ones by their averaging)."""
     if not keep:
         return residual
     b, n, c = residual.shape
@@ -280,7 +280,7 @@ def current_generated(algo, data, batch, cond, partner, n_cur, emb):
     """lifelong.patch_current_generated: a share of the current samples once more as generated latents, chained from
     their partner frame's maps (encoder of now, train mode, as the old tasks' seeds) to the sample, with the sample's
     proprio, instruction and actions. Being generated then no longer marks a sample as an old task's, so the policy
-    cannot tell tasks with the same scene apart by it (experiments/2026-12-20_input_reliance: ss10p_patch_mlp took task
+    cannot tell tasks with the same scene apart by it (experiments/09_cross_run_diagnosis/2026-12-20_input_reliance: ss10p_patch_mlp took task
     9's bowl on real task-7 starts but not on generated ones). Returns (rows of global_cond, actions) or None."""
     k = int(round(algo.cfg.lifelong.get("patch_current_generated", 0.0) * n_cur))
     sel = torch.nonzero(partner["dt"] != 0).squeeze(1)[:k]
