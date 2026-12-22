@@ -253,12 +253,18 @@ def setup(algo):
     enc = algo.policy.dp.obs_encoder
     training = algo.policy.training
     algo.policy.eval()
-    parts = []
+    parts, latents = [], []
     for batch in algo.seed_batches:
         with capture(enc) as raw:
             z = algo.policy.encode_latents(batch)[0]
         parts.append(tokens(enc, raw, len(z)).half())
+        latents.append(z[:, :algo._image_dim()].half())
     algo.policy.train(training)
+    if algo.cfg.lifelong.get("patch_replay_seed_diff", 0.0):
+        algo.patch_seed_latents = torch.cat(latents)
+        count = torch.tensor([len(e["seeds"]) for e in algo.store], device=algo.cfg.device)
+        algo.patch_seed_range = (torch.cumsum(count, 0) - count, count)  # the seeds of old task j: first index, number
+        assert count.sum() == len(algo.patch_seed_latents), (count, len(algo.patch_seed_latents))
     algo.patch_sr_maps, algo.patch_sr_emb = torch.cat(parts), enc.spatial_embedding.detach().clone()
     a, x = algo.seed_g[algo.lat_seed], algo.old_base[algo.lat_task] + algo.lat_sample
     algo.patch_sr_members = torch.nonzero((x - a).abs() <= HOP).squeeze(1)
@@ -291,14 +297,20 @@ def note_residuals(algo, residual):
 
 
 @torch.no_grad()
-def vary(algo, z, seed_latents):
-    """lifelong.patch_replay_noise / patch_replay_residual: the variation a regression averages away, put back onto the
-    replayed latents z. noise: normal noise of that share of every dimension's spread over the raw seeds (running mean
-    over the steps). residual: that multiple of the error the generator made on a random recent raw seed pair. Without
-    it the policy fits the generated points as well as the oracle fits real latents, but not the real latents around
+def vary(algo, z, seed_latents, tasks=None):
+    """lifelong.patch_replay_seed_diff / patch_replay_noise / patch_replay_residual: the variation a regression averages
+    away, put back onto the replayed latents z (of old tasks `tasks`). seed_diff: that multiple of the difference between
+    two random raw seeds' latents of the same task, so along directions in which real frames of the task differ. noise:
+    normal noise of that share of every dimension's spread over the raw seeds (running mean over the steps). residual:
+    that multiple of the error the generator made on a random recent raw seed pair. Without it the policy fits the generated points as well as the oracle fits real latents, but not the real latents around
     them (experiments/2026-12-22_generator_postmortem, variation_arms.py)."""
     lc = algo.cfg.lifelong
     noise, residual = lc.get("patch_replay_noise", 0.0), lc.get("patch_replay_residual", 0.0)
+    seed_diff = lc.get("patch_replay_seed_diff", 0.0)
+    if seed_diff:
+        first, count = algo.patch_seed_range[0][tasks], algo.patch_seed_range[1][tasks]
+        a, b = [first + (torch.rand(len(z), generator=algo.lat_gen, device=z.device) * count).long() for _ in range(2)]
+        z = z + seed_diff * (algo.patch_seed_latents[a] - algo.patch_seed_latents[b]).float()
     if noise:
         var = seed_latents.detach().float().var(0)
         algo.patch_dim_var = var if algo.patch_dim_var is None else 0.99 * algo.patch_dim_var + 0.01 * var
@@ -365,7 +377,9 @@ def observe(algo, data):
         mem = algo.member_order[(algo.seed_start[seeds[0]] + pick)[valid]]
         P = algo._prop_dim()
         low = torch.cat([algo.lat_low[mem][:, :P], cond[n_cur:, r + P:][valid]], 1)
-        member_latents = vary(algo, replay(algo, maps[n_cur:][valid], mem, emb), cond[n_cur:, :r])
+        if algo.patch_seed_latents is not None:  # the seeds of this step through the encoder of now, the others a few steps old
+            algo.patch_seed_latents[seeds[0]] = cond[n_cur:, :r].detach().half()
+        member_latents = vary(algo, replay(algo, maps[n_cur:][valid], mem, emb), cond[n_cur:, :r], algo.lat_task[mem])
         global_cond = torch.cat([cond, torch.cat([member_latents, low], 1)])
         actions = torch.cat([actions, algo.lat_actions[mem]])
     extra = current_generated(algo, data, batch, cond, partner, n_cur, emb)

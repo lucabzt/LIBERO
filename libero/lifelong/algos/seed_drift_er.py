@@ -680,7 +680,7 @@ class SeedDriftER(ER):
         self.latent_std = None
         self.sr_cond = self.sr_y = None
         self.patch = self.patch_var = None  # drift_compensation=patch_grad (patch_replay.py)
-        self.patch_dim_var = self.patch_residuals = None
+        self.patch_dim_var = self.patch_residuals = self.patch_seed_latents = None
 
     # ------------------------------------------------------------------ storage at the end of a task
     @torch.no_grad()

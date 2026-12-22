@@ -232,7 +232,9 @@ patch_current_generated: 0.0
 # predicted change; the others stay the seed's map (0: all positions)
 patch_keep_positions: 0
 # variation added to every replayed latent of the patch generator, which as a regression gives the same averaged latent for a
-# frame every time (experiments/2026-12-22_generator_postmortem): normal noise, as a share of each latent dimension's spread
-# over the raw seeds | a multiple of the generator's own error on a random recent raw seed pair. 0: off
+# frame every time (experiments/2026-12-22_generator_postmortem): seed_diff x the difference of two random raw seeds' latents
+# of the same task | normal noise, as a share of each latent dimension's spread over the raw seeds | a multiple of the
+# generator's own error on a random recent raw seed pair. Nothing extra is stored. 0: off
+patch_replay_seed_diff: 0.0
 patch_replay_noise: 0.0
 patch_replay_residual: 0.0
