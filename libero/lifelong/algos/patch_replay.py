@@ -163,9 +163,11 @@ def track_scale(algo, target):
     algo.patch_var = v if algo.patch_var is None else 0.99 * algo.patch_var + 0.01 * v
 
 
-def pair_loss(algo, maps, a, b, prop, steps, target, emb):
+def pair_loss(algo, maps, a, b, prop, steps, target, emb, note=False):
     start, cur = chain(algo.patch, maps, a, b, prop, steps, last=True)
     pred = pool(hop(algo.patch, start, cur, b, prop, steps), emb)
+    if note:
+        note_residuals(algo, target - pred)
     return (pred - target).square().mean() / algo.patch_var
 
 
@@ -275,6 +277,38 @@ def replay(algo, maps, mem, emb):
     return pool(chain(algo.patch, maps, a, x, algo.old_prop, algo.old_steps)[0], emb)
 
 
+RESIDUALS = 4096
+
+
+def note_residuals(algo, residual):
+    """The generator's errors on the raw seed pairs of the last steps (newest RESIDUALS of them, in memory only)."""
+    residual = residual.detach().half()
+    if algo.patch_residuals is None:
+        algo.patch_residuals, algo.patch_residual_count = residual.new_zeros(RESIDUALS, residual.shape[1]), 0
+    i = (algo.patch_residual_count + torch.arange(len(residual), device=residual.device)) % RESIDUALS
+    algo.patch_residuals[i] = residual
+    algo.patch_residual_count += len(residual)
+
+
+@torch.no_grad()
+def vary(algo, z, seed_latents):
+    """lifelong.patch_replay_noise / patch_replay_residual: the variation a regression averages away, put back onto the
+    replayed latents z. noise: normal noise of that share of every dimension's spread over the raw seeds (running mean
+    over the steps). residual: that multiple of the error the generator made on a random recent raw seed pair. Without
+    it the policy fits the generated points as well as the oracle fits real latents, but not the real latents around
+    them (experiments/2026-12-22_generator_postmortem, variation_arms.py)."""
+    lc = algo.cfg.lifelong
+    noise, residual = lc.get("patch_replay_noise", 0.0), lc.get("patch_replay_residual", 0.0)
+    if noise:
+        var = seed_latents.detach().float().var(0)
+        algo.patch_dim_var = var if algo.patch_dim_var is None else 0.99 * algo.patch_dim_var + 0.01 * var
+        z = z + noise * algo.patch_dim_var.sqrt() * torch.randn(z.shape, generator=algo.lat_gen, device=z.device)
+    if residual and algo.patch_residuals is not None:
+        n = min(algo.patch_residual_count, RESIDUALS)
+        z = z + residual * algo.patch_residuals[torch.randint(n, (len(z),), generator=algo.lat_gen, device=z.device)].float()
+    return z
+
+
 @torch.no_grad()
 def current_generated(algo, data, batch, cond, partner, n_cur, emb):
     """lifelong.patch_current_generated: a share of the current samples once more as generated latents, chained from
@@ -331,7 +365,8 @@ def observe(algo, data):
         mem = algo.member_order[(algo.seed_start[seeds[0]] + pick)[valid]]
         P = algo._prop_dim()
         low = torch.cat([algo.lat_low[mem][:, :P], cond[n_cur:, r + P:][valid]], 1)
-        global_cond = torch.cat([cond, torch.cat([replay(algo, maps[n_cur:][valid], mem, emb), low], 1)])
+        member_latents = vary(algo, replay(algo, maps[n_cur:][valid], mem, emb), cond[n_cur:, :r])
+        global_cond = torch.cat([cond, torch.cat([member_latents, low], 1)])
         actions = torch.cat([actions, algo.lat_actions[mem]])
     extra = current_generated(algo, data, batch, cond, partner, n_cur, emb)
     if extra is not None:
@@ -361,7 +396,7 @@ def update(algo, data, maps, n_cur, partner, seeds, emb):
         a, b = algo.seed_g[seeds[0]], algo.seed_g[seeds[1]]
         ok = a != b
         terms.append(pair_loss(algo, maps[n_cur:][ok], a[ok], b[ok], algo.old_prop, algo.old_steps,
-                               target[n_cur:][ok], emb))
+                               target[n_cur:][ok], emb, note=bool(algo.cfg.lifelong.get("patch_replay_residual", 0.0))))
         terms.append(self_replay_loss(algo, len(a)))
     step(algo.patch, algo.patch_opt, sum(terms) / len(terms))
     algo.patch_losses.append(torch.stack([t.detach() for t in terms]))

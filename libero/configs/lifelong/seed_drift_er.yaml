@@ -231,3 +231,8 @@ patch_current_generated: 0.0
 # per agentview frame, only this many map positions (of 16) get the generator's residual, those with the largest
 # predicted change; the others stay the seed's map (0: all positions)
 patch_keep_positions: 0
+# variation added to every replayed latent of the patch generator, which as a regression gives the same averaged latent for a
+# frame every time (experiments/2026-12-22_generator_postmortem): normal noise, as a share of each latent dimension's spread
+# over the raw seeds | a multiple of the generator's own error on a random recent raw seed pair. 0: off
+patch_replay_noise: 0.0
+patch_replay_residual: 0.0
