@@ -13,6 +13,7 @@ encoder gets none from the generator, so no EMA target is needed).
 """
 import math
 from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 import torch
@@ -179,6 +180,64 @@ def self_replay_loss(algo, n):
     return (pool(out, algo.patch_sr_emb) - algo.patch_sr_y[i].float()).square().mean() / algo.patch_var
 
 
+MOVING = ("static", "dynamic", "mixed", "mapped")
+
+
+def replay_offset(kind, teacher, start, maps, emb_start, emb, a, x, prop, steps, cameras, to_now=None):
+    """Offset latent(x) - latent(a) that the generator of the task's start (teacher) gives for a member x of the seed a, as
+    a target in the encoder of now. start / maps: the seed's map tokens at the start of the task / now. static: the offset
+    of the start as it is. dynamic: the teacher's offset on the maps of now. mixed: static's direction with dynamic's size,
+    per camera (as lifelong.world_continuous=mixed). mapped: static's offset through to_now, the map of latent
+    differences fitted on the raw seeds, which exist in both encoders (seed_drift_er.fit_seed_map)."""
+    if kind != "dynamic":
+        fixed = pool(hop(teacher, start, a, x, prop, steps), emb_start) - pool(start, emb_start)
+        if kind == "static":
+            return fixed
+        if kind == "mapped":
+            return to_now(fixed)
+    moved = pool(hop(teacher, maps, a, x, prop, steps), emb) - pool(maps, emb)
+    if kind == "dynamic":
+        return moved
+    fixed, moved = fixed.unflatten(1, (cameras, -1)), moved.unflatten(1, (cameras, -1))
+    return (fixed / fixed.norm(dim=2, keepdim=True).clamp(min=1e-6) * moved.norm(dim=2, keepdim=True)).flatten(1)
+
+
+@torch.no_grad()
+def fit_maps_from_start(algo):
+    """patch_self_replay=mapped: per old task the map of latent differences from the encoder of the task's start to now."""
+    from libero.lifelong.algos.seed_drift_er import fit_seed_map
+    r, training = algo._image_dim(), algo.policy.training
+    algo.policy.eval()
+    now = torch.cat([algo.policy.encode_latents(batch)[0][:, :r].float() for batch in algo.seed_batches])
+    algo.policy.train(training)
+    start = pool(algo.patch_sr_maps.float(), algo.patch_sr_emb)
+    algo.offset_maps = [fit_seed_map(start[algo.seed_task == j], now[algo.seed_task == j],
+                                     algo.cfg.lifelong.get("offset_map_ridge", 0.1)) for j in range(len(algo.store))]
+
+
+def moving_self_replay_loss(algo, seeds, maps, emb):
+    """lifelong.patch_self_replay other than start: one member within a hop per raw seed of this step, from the seed's maps
+    of this step (encoder of now), with the target replay_offset. The generator then rehearses the old tasks' members
+    under the encoder as it drifts, not only the raw seed pairs."""
+    lc = algo.cfg.lifelong
+    if lc.patch_self_replay == "mapped" and (algo.n_steps == 1 or algo.n_steps % lc.refit_every == 0):
+        fit_maps_from_start(algo)
+    first, count = algo.patch_sr_first[seeds], algo.patch_sr_count[seeds]
+    ok = count > 0
+    if not ok.any():
+        return maps.sum() * 0.
+    maps, seeds, first, count = maps[ok], seeds[ok], first[ok], count[ok]
+    m = algo.patch_sr_members[first + (torch.rand(len(count), device=count.device) * count).long()]
+    a, x = algo.seed_g[seeds], algo.old_base[algo.lat_task[m]] + algo.lat_sample[m]
+    with torch.no_grad():
+        offset = replay_offset(lc.patch_self_replay, algo.patch_teacher, algo.patch_sr_maps[seeds].float(), maps,
+                               algo.patch_sr_emb, emb, a, x, algo.old_prop, algo.old_steps,
+                               len(algo.policy.dp.obs_encoder.rgb_keys), lambda d: algo._map_offsets(d, algo.lat_task[m]))
+        target = pool(maps, emb) + offset
+    pred = pool(hop(algo.patch, maps, a, x, algo.old_prop, algo.old_steps), emb)
+    return (pred - target).square().mean() / algo.patch_var
+
+
 def step(model, opt, loss):
     opt.zero_grad(set_to_none=True)
     loss.backward()
@@ -241,8 +300,10 @@ def begin(algo):
     assert lc.near_seed_reach is None and lc.latent_fraction == 1. and not lc.latent_pred_weight
     get_model(algo)
     algo.patch_opt = torch.optim.AdamW(algo.patch.parameters(), lr=lc.patch_lr, fused=True)
-    algo.patch_sr_y = None
+    algo.patch_sr_y = algo.patch_teacher = None
     algo.patch_losses = []
+    kind = lc.get("patch_self_replay", "start")
+    assert kind == "start" or (kind in MOVING and not lc.patch_end_steps), f"patch_self_replay={kind}, end-of-task fit {lc.patch_end_steps}"
 
 
 @torch.no_grad()
@@ -268,6 +329,19 @@ def setup(algo):
     algo.patch_sr_maps, algo.patch_sr_emb = torch.cat(parts), enc.spatial_embedding.detach().clone()
     a, x = algo.seed_g[algo.lat_seed], algo.old_base[algo.lat_task] + algo.lat_sample
     algo.patch_sr_members = torch.nonzero((x - a).abs() <= HOP).squeeze(1)
+    kind = algo.cfg.lifelong.get("patch_self_replay", "start")
+    if kind != "start":  # no cached targets: the generator of now, frozen, gives them per step (moving_self_replay_loss)
+        algo.patch_teacher = deepcopy(algo.patch).eval().requires_grad_(False)
+        seed = algo.lat_seed[algo.patch_sr_members]
+        algo.patch_sr_members = algo.patch_sr_members[torch.argsort(seed, stable=True)]
+        algo.patch_sr_count = torch.bincount(seed, minlength=len(algo.patch_sr_maps))
+        algo.patch_sr_first = torch.cumsum(algo.patch_sr_count, 0) - algo.patch_sr_count
+        size = sum(p.numel() * p.element_size() for p in algo.patch_teacher.parameters())
+        algo.replay_cost["patch_teacher_bytes_during_task"] = int(size)
+        print(f"[patch] task {algo.current_task}: {kind} self-replay on the maps of every step, {len(seed)} of {len(a)} "
+              f"members within {HOP} frames of their seed, {len(algo.patch_sr_maps)} seeds, frozen generator of the "
+              f"task's start {size / 1e6:.1f} MB (in memory during the task only)")
+        return
     ys = []
     for m in algo.patch_sr_members.split(1024):
         out = hop(algo.patch, algo.patch_sr_maps[algo.lat_seed[m]].float(), a[m], x[m], algo.old_prop, algo.old_steps)
@@ -411,7 +485,8 @@ def update(algo, data, maps, n_cur, partner, seeds, emb):
         ok = a != b
         terms.append(pair_loss(algo, maps[n_cur:][ok], a[ok], b[ok], algo.old_prop, algo.old_steps,
                                target[n_cur:][ok], emb, note=bool(algo.cfg.lifelong.get("patch_replay_residual", 0.0))))
-        terms.append(self_replay_loss(algo, len(a)))
+        terms.append(self_replay_loss(algo, len(a)) if algo.patch_teacher is None else
+                     moving_self_replay_loss(algo, seeds[0], maps[n_cur:], emb))
     step(algo.patch, algo.patch_opt, sum(terms) / len(terms))
     algo.patch_losses.append(torch.stack([t.detach() for t in terms]))
     if algo.n_steps % 1000 == 0:

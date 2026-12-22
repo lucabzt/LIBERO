@@ -229,6 +229,11 @@ patch_lr: 0.0001
 # redrawn from the adapted generator on the seeds encoded at the end of the task, plus the raw seed pairs encoded then
 # (as world_grad's end-of-task fit), weights 0.5 current / 0.25 self-replay / 0.25 seed pairs
 patch_end_old: start
+# targets of the self-replay during a task. start: generator output at the start of the task, on the seeds' maps of then.
+# The others rehearse on the maps of every step (encoder of now) with a frozen copy of the start's generator as teacher:
+# static = its offsets of the start | dynamic = its offsets on the maps of now | mixed = direction of static, size of
+# dynamic (as world_continuous) | mapped = static through the raw seeds' map to the encoder of now (refit_every)
+patch_self_replay: start
 # share of the current batch also trained as generated latents (chained from a partner frame), next to the real ones,
 # so that being generated does not mark a sample as an old task's (0: off)
 patch_current_generated: 0.0
