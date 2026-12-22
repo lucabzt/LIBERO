@@ -62,7 +62,11 @@ offset_map: none
 offset_map_ridge: 0.1
 # offset generator per task (drift_compensation=gen_grad): none | cond (offset given seed, proprio, action, dt)
 # | joint (offset, action, proprio given seed, dt; nothing stored per sample)
+# | path (drift_compensation=seed_offset_grad, paired seeds: a latent dynamics transformer per task along the path from the
+# seed, trained once at the end of its task and then frozen, path_dynamics.py; gen_pca directions, gen_width, gen_layers,
+# gen_train_steps; use with offset_map=seeds. 128 / 128 / 4 / 1000: 2.2 MB per task in fp16)
 generator: none
+gen_layers: 4
 gen_width: 1024
 gen_pca: 256
 gen_train_steps: 6000

@@ -13,6 +13,7 @@ from libero.lifelong.algos.base import Sequential
 from libero.lifelong.algos.er import ER, merge_datas
 from libero.lifelong.algos.offset_generator import (OffsetGenerator, ResMLP, SharedOffsetGenerator, flow_sample,
                                                     smooth_action_chunks, time_emb)
+from libero.lifelong.algos.path_dynamics import PathDynamics
 from libero.lifelong.algos.rand_er import EndlessRandomSampler
 
 
@@ -949,7 +950,32 @@ class SeedDriftER(ER):
         for q in self.shared_gen.parameters():
             q.requires_grad_(False)
 
+    def _fit_path_dynamics(self, e, task_id):
+        """lifelong.generator=path: this task's frozen latent dynamics model (path_dynamics.py)"""
+        lc = self.cfg.lifelong
+        path = os.path.join(self.experiment_dir, "seed_drift", f"gen_task{task_id}.pt")
+        members = torch.nonzero(self._nonseed(e)).squeeze(1)
+        dev = e["cond"].device
+        with torch.random.fork_rng(devices=[dev] if dev.type == "cuda" else []):
+            torch.manual_seed(self.cfg.seed * 1000 + task_id)
+            gen = PathDynamics(self._image_dim(), self._prop_dim(), e["actions"].shape[-1], PathDynamics.longest(e, members),
+                               lc.gen_pca, lc.gen_width, lc.get("gen_layers", 4)).to(dev)
+        if os.path.exists(path):
+            gen.load_state_dict(torch.load(path, map_location=dev))
+            print(f"[info] SeedDriftER: path dynamics of task {task_id} loaded from {path}")
+        else:
+            t0 = time.time()
+            err = gen.fit(e, members, lc.gen_train_steps, seed=self.cfg.seed * 1000 + task_id)
+            torch.save(gen.state_dict(), path)
+            print(f"[info] SeedDriftER: path dynamics of task {task_id}: {gen.storage_bytes() / 1e6:.2f} MB fp16, error on its "
+                  f"{len(members)} members {err:.3f} of their spread, {time.time() - t0:.0f} s")
+        for q in gen.parameters():
+            q.requires_grad_(False)
+        return gen.eval()
+
     def _fit_generator(self, e, task_id):
+        if self.cfg.lifelong.generator == "path":
+            return self._fit_path_dynamics(e, task_id)
         R, P = self._image_dim(), self._prop_dim()
         lc = self.cfg.lifelong
         path = os.path.join(self.experiment_dir, "seed_drift", f"gen_task{task_id}.pt")
@@ -1018,6 +1044,9 @@ class SeedDriftER(ER):
             "[error] cross_demo_offsets=gen samples from the shared generator (generator=cond, gen_shared=true)"
         assert not self._offset_map_on() or lc.drift_compensation in ("gen_grad", "seed_offset_grad"), \
             "[error] offset_map=seeds maps old-space offsets (drift_compensation gen_grad or seed_offset_grad)"
+        assert lc.get("generator", "none") != "path" or (lc.drift_compensation == "seed_offset_grad" and not lc.get("gen_shared", False)
+                                                         and lc.get("seed_selection", "kmeans") == "paired"), \
+            "[error] generator=path: drift_compensation=seed_offset_grad, gen_shared=false, paired seeds"
         assert not self._bridge_on() or (lc.get("seed_selection", "kmeans") == "paired" and lc.drift_compensation == "pred_grad"
                                          and lc.get("latent_pred_seed_pairs", False) and self._ar_len() > 0
                                          and lc.get("latent_pred_basis_new", 0) > 0), \
@@ -1065,6 +1094,8 @@ class SeedDriftER(ER):
             s_img = img[e["seeds"]]
             if lc.drift_compensation in ("world_grad", "patch_grad"):
                 off.append(img.new_empty((int(nonseed.sum()), 0)))
+            elif lc.get("generator", "none") == "path":  # the members' true latents are not used any more
+                off.append(self.generators[j].offsets(e, torch.nonzero(nonseed).squeeze(1)))
             else:
                 off.append((img - s_img[e["assign"]])[nonseed])
             low.append(e["cond"][nonseed, R:])
@@ -1233,6 +1264,9 @@ class SeedDriftER(ER):
             head, total = 0, n_seed * lat16 + n_lat * (side16 + 2)
         elif mode == "lerp_grad":
             head, total = 0, n_seed * lat16 + n_lat * side16
+        elif self.cfg.lifelong.get("generator", "none") == "path":
+            head = sum(g.storage_bytes() for g in self.generators)
+            total = n_seed * lat16 + n_lat * side16 + head
         else:
             head, total = 0, (n_seed + n_lat) * lat16
         self.replay_cost["storage_bytes_fp16"] = int(total)
