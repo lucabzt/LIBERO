@@ -581,6 +581,27 @@ class BridgeHead(nn.Module):
         return lerp(z1, z2, e1, e2, x) + self(z1, z2, prop, steps, e1, e2, x)[:, :len(V)] @ V
 
 
+def fit_seed_map(old, new, ridge, neighbours=5, block=512):
+    """
+    Map of latent differences from the encoder F_j that stored them to the current one, fitted on the task's raw seeds
+    only, which exist in both spaces (old: F_j(s), new: F_t(s), both without augmentation): one scale per block of
+    dimensions (camera and time step) from every seed and its nearest seeds, because offsets are short and the encoder
+    is not linear, plus a ridge regression of what the scales leave (relative strength ridge, dual form: few seeds, 2048
+    dimensions). Returns (scale, X, A): d -> d * scale + (d X^T) A.
+    """
+    n = len(old)
+    k = min(neighbours, n - 1)
+    nn_ = (torch.cdist(old, old) + 1e9 * torch.eye(n, device=old.device)).topk(k, largest=False).indices
+    p, q = old[:, None] - old[nn_], new[:, None] - new[nn_]
+    scale = torch.cat([((p[..., i: i + block] * q[..., i: i + block]).sum()
+                        / (p[..., i: i + block] ** 2).sum().clamp(min=1e-8)).expand(min(block, old.shape[1] - i))
+                       for i in range(0, old.shape[1], block)])
+    X, Y = old - old.mean(0), new - new.mean(0)
+    K = X @ X.T
+    A = torch.linalg.solve(K + ridge * K.trace() / n * torch.eye(n, device=K.device, dtype=K.dtype), Y - X * scale)
+    return scale, X, A
+
+
 def lerp(z1, z2, e1, e2, x):
     return z1 + ((x - e1).float() / (e2 - e1).float())[:, None] * (z2 - z1)
 
@@ -994,6 +1015,8 @@ class SeedDriftER(ER):
         assert lc.get("cross_demo_offsets", "noise") != "gen" or (lc.get("generator", "none") == "cond"
                                                                   and lc.get("gen_shared", False)), \
             "[error] cross_demo_offsets=gen samples from the shared generator (generator=cond, gen_shared=true)"
+        assert not self._offset_map_on() or lc.drift_compensation in ("gen_grad", "seed_offset_grad"), \
+            "[error] offset_map=seeds maps old-space offsets (drift_compensation gen_grad or seed_offset_grad)"
         assert not self._bridge_on() or (lc.get("seed_selection", "kmeans") == "paired" and lc.drift_compensation == "pred_grad"
                                          and lc.get("latent_pred_seed_pairs", False) and self._ar_len() > 0
                                          and lc.get("latent_pred_basis_new", 0) > 0), \
@@ -1236,6 +1259,8 @@ class SeedDriftER(ER):
             return
         if mode.endswith("_grad"):
             self.lat_img = None  # built per step in observe
+            if self._offset_map_on():
+                self._fit_offset_maps()
             return
         was_training = self.policy.training
         self.policy.eval()
@@ -1261,6 +1286,41 @@ class SeedDriftER(ER):
                       + " ".join(f"{d:.2f}" for d in drift))
         else:
             raise ValueError(f"[error] unknown lifelong.drift_compensation {mode}")
+
+    def _offset_map_on(self):
+        return self.cfg.lifelong.get("offset_map", "none") == "seeds"
+
+    @torch.no_grad()
+    def _fit_offset_maps(self):
+        """
+        lifelong.offset_map=seeds: per past task the map of old-space offsets into the current encoder's space
+        (fit_seed_map) from its raw seeds, at the start of the task and every refit_every steps. The offsets stay those of
+        the task's own encoder and get up to 2.2x too long and turned as the encoder trains on
+        (experiments/2026-12-22_generator_postmortem, drift_map.py). Nothing extra is stored: the seeds' latents F_j(s)
+        are the shared generator's condition already.
+        """
+        R = self._image_dim()
+        was_training = self.policy.training
+        self.policy.eval()
+        cur = torch.cat([self.policy.encode_latents(d)[0].float()[:, :R] for d in self.seed_batches])
+        self.policy.train(was_training)
+        self.offset_maps = []
+        for j in range(len(self.store)):
+            sm = self.seed_task == j
+            self.offset_maps.append(fit_seed_map(self.seed_stale[sm].float(), cur[sm], self.cfg.lifelong.get("offset_map_ridge", 0.1)))
+        if self.n_steps == 0:
+            print("[info] SeedDriftER: offset maps from the raw seeds, mean scale per past task: "
+                  + " ".join(f"{m[0].mean().item():.2f}" for m in self.offset_maps))
+
+    @torch.no_grad()
+    def _map_offsets(self, off, task):
+        """Old-space offsets of members of the tasks task (one index per row) in the current encoder's space."""
+        out = torch.empty_like(off)
+        for j in torch.unique(task).tolist():
+            m = task == j
+            scale, X, A = self.offset_maps[j]
+            out[m] = off[m] * scale + (off[m] @ X.T) @ A
+        return out
 
     def _next_latent_indices(self):
         n, out, need = len(self.lat_off), [], self.lat_bs
@@ -2072,7 +2132,7 @@ class SeedDriftER(ER):
         cur = data
         mode = self.cfg.lifelong.drift_compensation
         per_step = mode.endswith("_grad")
-        if not per_step and self.n_steps > 0 and self.n_steps % self.cfg.lifelong.refit_every == 0:
+        if (not per_step or self._offset_map_on()) and self.n_steps > 0 and self.n_steps % self.cfg.lifelong.refit_every == 0:
             self._refit()
         self.n_steps += 1
         buf = next(self.seed_loader)
@@ -2176,6 +2236,8 @@ class SeedDriftER(ER):
                 off = self._lerp_offsets(data, n_cur, prev_obs, next_obs, valid, mem, seed_img.detach())
             elif mode != "oracle_grad":
                 off = self._step_offsets(mode, mem)
+            if self._offset_map_on():
+                off = self._map_offsets(off, self.lat_task[mem])
             if mode == "oracle_grad":
                 lat, lat_act = self._oracle_latents()
             else:
