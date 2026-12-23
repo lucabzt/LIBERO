@@ -18,6 +18,7 @@ from pathlib import Path
 
 import torch
 from torch import nn
+from torch.func import functional_call
 from torch.nn import functional as F
 from torch.utils.data import DataLoader
 
@@ -145,6 +146,10 @@ def hop(model, maps, a, x, prop, steps):
 def chain(model, maps, a, b, prop, steps, last=False):
     """Hops of at most HOP frames from frame a toward frame b, each from the previous hop's output. last: stop before the
     final hop (the generator trains that one from its own chain). Returns the maps and the frame reached."""
+    return chain_grad(model, maps, a, b, prop, steps, last)
+
+
+def chain_grad(model, maps, a, b, prop, steps, last=False):
     maps, cur = maps.clone(), a.clone()
     while True:
         rem = b - cur
@@ -296,7 +301,7 @@ def with_partners(algo, dataset):
 def begin(algo):
     """Start of every task: the generator (first task) and its optimizer for the updates during the task."""
     lc = algo.cfg.lifelong
-    assert lc.seed_selection in ("paired", "staggered_pairs") and not lc.member_encoder_grad and lc.seed_assign is None
+    assert lc.seed_selection in ("paired", "staggered_pairs") and lc.seed_assign is None
     assert lc.near_seed_reach is None and lc.latent_fraction == 1. and not lc.latent_pred_weight
     get_model(algo)
     algo.patch_opt = torch.optim.AdamW(algo.patch.parameters(), lr=lc.patch_lr, fused=True)
@@ -355,6 +360,28 @@ def replay(algo, maps, mem, emb):
     """Latents of the members mem, chained from their seeds' maps of this step."""
     a, x = algo.seed_g[algo.lat_seed[mem]], algo.old_base[algo.lat_task[mem]] + algo.lat_sample[mem]
     return pool(chain(algo.patch, maps, a, x, algo.old_prop, algo.old_steps)[0], emb)
+
+
+def frozen_generator(algo):
+    """The generator of now as a fixed function: gradients reach its input, not its weights. The weights are copies, because
+    the generator's own step (update) changes them before the policy loss is propagated back."""
+    weights = {k: v.detach().clone() for k, v in algo.patch.state_dict(keep_vars=True).items()}
+    return lambda *args: functional_call(algo.patch, weights, args)
+
+
+def replay_with_grad(algo, maps, seed_latents, mem, emb):
+    """lifelong.member_encoder_grad=true: replay()'s latents, through which the policy loss also trains the encoder on the
+    seeds' images, as in the old-space runs, where this keeps the replay valid under the moving encoder (ss10_shared 0.838,
+    without it 0.602; experiments/2026-12-22_generator_postmortem, takeaway 50). lifelong.patch_member_grad: through = back
+    through the generator into the seed's maps | seed = as if the member were the seed's latent + a fixed offset
+    (the old-space runs' rule)."""
+    kind = algo.cfg.lifelong.get("patch_member_grad", "through")
+    if kind == "seed":
+        z = replay(algo, maps.detach(), mem, emb.detach())
+        return seed_latents + (z - seed_latents).detach()
+    assert kind == "through", kind
+    a, x = algo.seed_g[algo.lat_seed[mem]], algo.old_base[algo.lat_task[mem]] + algo.lat_sample[mem]
+    return pool(chain_grad(frozen_generator(algo), maps, a, x, algo.old_prop, algo.old_steps)[0], emb)
 
 
 RESIDUALS = 4096
@@ -441,7 +468,8 @@ def observe(algo, data):
     enc = p.dp.obs_encoder
     with capture(enc) as raw:
         cond = enc(p.dp.normalizer.normalize(batch["obs"]))
-    maps = tokens(enc, raw, len(cond)).detach().float()
+    maps_grad = tokens(enc, raw, len(cond)).float()
+    maps = maps_grad.detach()
     emb = enc.spatial_embedding.detach()
     global_cond, actions = cond, batch["action"]
     if seeds is not None:
@@ -453,7 +481,11 @@ def observe(algo, data):
         low = torch.cat([algo.lat_low[mem][:, :P], cond[n_cur:, r + P:][valid]], 1)
         if algo.patch_seed_latents is not None:  # the seeds of this step through the encoder of now, the others a few steps old
             algo.patch_seed_latents[seeds[0]] = cond[n_cur:, :r].detach().half()
-        member_latents = vary(algo, replay(algo, maps[n_cur:][valid], mem, emb), cond[n_cur:, :r], algo.lat_task[mem])
+        if algo.cfg.lifelong.member_encoder_grad:
+            assert not any(algo.cfg.lifelong.get(k, 0.0) for k in ("patch_replay_seed_diff", "patch_replay_noise", "patch_replay_residual"))
+            member_latents = replay_with_grad(algo, maps_grad[n_cur:][valid], cond[n_cur:, :r][valid], mem, enc.spatial_embedding)
+        else:
+            member_latents = vary(algo, replay(algo, maps[n_cur:][valid], mem, emb), cond[n_cur:, :r], algo.lat_task[mem])
         global_cond = torch.cat([cond, torch.cat([member_latents, low], 1)])
         actions = torch.cat([actions, algo.lat_actions[mem]])
     extra = current_generated(algo, data, batch, cond, partner, n_cur, emb)
