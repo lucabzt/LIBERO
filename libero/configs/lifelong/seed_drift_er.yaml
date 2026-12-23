@@ -249,5 +249,6 @@ patch_replay_noise: 0.0
 patch_replay_residual: 0.0
 # drift_compensation=patch_grad with member_encoder_grad=true: how the policy loss on the replayed members reaches the encoder.
 # through: back through the generator (its weights fixed for this) into the seed's maps | seed: as if the member were the
-# seed's latent + a fixed offset, the rule of the old-space runs
+# seed's latent + a fixed offset, the rule of the old-space runs | near: that rule with the member's nearest raw seed of any demo
+# (the generator still starts from its own demo's seed; one stored index per member)
 patch_member_grad: through

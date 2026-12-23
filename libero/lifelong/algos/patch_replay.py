@@ -316,6 +316,8 @@ def setup(algo):
     """Start of a task with old tasks: the seeds' maps through the encoder of now (eval) and self-replay targets of the
     generator as it is now for every member within one hop of its seed (as AR-32's latent_pred_self_replay)."""
     algo._setup_ar_tables()
+    if near_grad(algo):
+        setup_near(algo)
     enc = algo.policy.dp.obs_encoder
     training = algo.policy.training
     algo.policy.eval()
@@ -369,13 +371,53 @@ def frozen_generator(algo):
     return lambda *args: functional_call(algo.patch, weights, args)
 
 
+def near_grad(algo):
+    lc = algo.cfg.lifelong
+    return lc.member_encoder_grad and lc.get("patch_member_grad", "through") == "near"
+
+
+@torch.no_grad()
+def setup_near(algo):
+    """patch_member_grad=near, start of a task: for every raw seed the members whose nearest seed of the task it is (latents of the
+    task's own encoder, as the old-space runs assign their members; one index per member to store)."""
+    r, near, base = algo._image_dim(), [], 0
+    for e in algo.store:
+        seeds, x = e["cond"][e["seeds"], :r].float(), torch.nonzero(algo._nonseed(e)).squeeze(1)
+        near.append(torch.cat([torch.cdist(e["cond"][i, :r].float(), seeds).argmin(1) for i in x.split(2048)]) + base)
+        base += len(seeds)
+    near = torch.cat(near)
+    assert len(near) == len(algo.lat_seed)
+    algo.near_order = torch.argsort(near, stable=True)
+    algo.near_count = torch.bincount(near, minlength=base)
+    algo.near_start = torch.cumsum(algo.near_count, 0) - algo.near_count
+    algo.near_maps = None
+    own = (near == algo.lat_seed).float().mean().item()
+    print(f"[patch] task {algo.current_task}: encoder gradient of {len(near)} members through their nearest raw seed ({own:.2f} of them their own demo's)")
+
+
+@torch.no_grad()
+def refresh_near_maps(algo):
+    """All raw seeds' maps through the encoder of now (random crops, as in training), every refit_every steps: a member's own
+    seed, from which the generator starts, is usually not among the step's seeds."""
+    enc, parts = algo.policy.dp.obs_encoder, []
+    for batch in algo.seed_batches:
+        with capture(enc) as raw:
+            z = algo.policy.encode_latents(batch)[0]
+        parts.append(tokens(enc, raw, len(z)).half())
+    algo.near_maps = torch.cat(parts)
+
+
 def replay_with_grad(algo, maps, seed_latents, mem, emb):
     """lifelong.member_encoder_grad=true: replay()'s latents, through which the policy loss also trains the encoder on the
     seeds' images, as in the old-space runs, where this keeps the replay valid under the moving encoder (ss10_shared 0.838,
     without it 0.602; experiments/2026-12-22_generator_postmortem, takeaway 50). lifelong.patch_member_grad: through = back
     through the generator into the seed's maps | seed = as if the member were the seed's latent + a fixed offset
-    (the old-space runs' rule)."""
+    (the old-space runs' rule) | near = the same rule, but the seed is the member's nearest one of any demo (seed_latents), while
+    the generator still starts from the member's own seed."""
     kind = algo.cfg.lifelong.get("patch_member_grad", "through")
+    if kind == "near":
+        z = replay(algo, algo.near_maps[algo.lat_seed[mem]].float(), mem, emb.detach())
+        return seed_latents + (z - seed_latents).detach()
     if kind == "seed":
         z = replay(algo, maps.detach(), mem, emb.detach())
         return seed_latents + (z - seed_latents).detach()
@@ -473,10 +515,15 @@ def observe(algo, data):
     emb = enc.spatial_embedding.detach()
     global_cond, actions = cond, batch["action"]
     if seeds is not None:
-        count = algo.seed_count[seeds[0]]
+        near = near_grad(algo)
+        if near and (algo.near_maps is None or algo.n_steps % algo.cfg.lifelong.refit_every == 0):
+            refresh_near_maps(algo)
+        order, starts, counts = ((algo.near_order, algo.near_start, algo.near_count) if near else
+                                 (algo.member_order, algo.seed_start, algo.seed_count))
+        count = counts[seeds[0]]
         valid = count > 0
         pick = (torch.rand(len(count), generator=algo.lat_gen, device=dev) * count.clamp(min=1)).long()
-        mem = algo.member_order[(algo.seed_start[seeds[0]] + pick)[valid]]
+        mem = order[(starts[seeds[0]] + pick)[valid]]
         P = algo._prop_dim()
         low = torch.cat([algo.lat_low[mem][:, :P], cond[n_cur:, r + P:][valid]], 1)
         if algo.patch_seed_latents is not None:  # the seeds of this step through the encoder of now, the others a few steps old
