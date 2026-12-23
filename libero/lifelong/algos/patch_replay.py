@@ -296,7 +296,7 @@ def with_partners(algo, dataset):
 def begin(algo):
     """Start of every task: the generator (first task) and its optimizer for the updates during the task."""
     lc = algo.cfg.lifelong
-    assert lc.seed_selection == "paired" and not lc.member_encoder_grad and lc.seed_assign is None
+    assert lc.seed_selection in ("paired", "staggered_pairs") and not lc.member_encoder_grad and lc.seed_assign is None
     assert lc.near_seed_reach is None and lc.latent_fraction == 1. and not lc.latent_pred_weight
     get_model(algo)
     algo.patch_opt = torch.optim.AdamW(algo.patch.parameters(), lr=lc.patch_lr, fused=True)
@@ -483,8 +483,10 @@ def update(algo, data, maps, n_cur, partner, seeds, emb):
     if seeds is not None:
         a, b = algo.seed_g[seeds[0]], algo.seed_g[seeds[1]]
         ok = a != b
+        # staggered_pairs: few demos hold a second seed, so a step may draw no pair at all
         terms.append(pair_loss(algo, maps[n_cur:][ok], a[ok], b[ok], algo.old_prop, algo.old_steps,
-                               target[n_cur:][ok], emb, note=bool(algo.cfg.lifelong.get("patch_replay_residual", 0.0))))
+                               target[n_cur:][ok], emb, note=bool(algo.cfg.lifelong.get("patch_replay_residual", 0.0)))
+                     if ok.any() else maps.sum() * 0.)
         terms.append(self_replay_loss(algo, len(a)) if algo.patch_teacher is None else
                      moving_self_replay_loss(algo, seeds[0], maps[n_cur:], emb))
     step(algo.patch, algo.patch_opt, sum(terms) / len(terms))
