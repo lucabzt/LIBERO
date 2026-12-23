@@ -1,0 +1,20 @@
+# GenReplay (algos/gen_replay.py): k-means seeds kept raw + one shared diffusion generator of the
+# members' latent offsets from their seed. Needs policy.project_language=false.
+algo: GenReplay
+# share of every task's samples kept raw as seeds (k-means medoids of the image latents)
+seed_fraction: 0.01
+kmeans_n_init: 3
+# replayed raw seeds per current-task sample in every batch; each brings one generated member
+replay_ratio: 1.0
+# generator: residual MLP denoiser of this width, trained gen_train_steps steps (batch 512) at the
+# end of every task; DDIM noise schedule with gen_train_timesteps steps, gen_sample_steps to sample
+gen_width: 1024
+gen_train_steps: 24000
+gen_train_timesteps: 100
+gen_sample_steps: 20
+# what the denoiser predicts: v_prediction | sample | epsilon. Epsilon fails here: without the policy's
+# clip_sample (the offsets are standardized, not in [-1, 1]) its error at high noise is amplified ~16x
+# into the sample (experiments/2026-12-03_gen_replay_simple/test_generator.py)
+gen_prediction_type: v_prediction
+# share of the new task's offsets in the generator's training mix (the rest: self-replay)
+gen_new_task_share: 0.5

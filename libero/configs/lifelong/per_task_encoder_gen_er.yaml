@@ -1,0 +1,23 @@
+# PerTaskEncoderGenER (algos/per_task_encoder_gen_er.py): PerTaskEncoderER (one obs encoder snapshot
+# per task, task-aware evaluation, shared diffusion head) with the stored latents of the past tasks
+# replaced by GenReplay's shared diffusion generator: only the k-means seed latents, the actions and
+# the proprio of the past data are stored, no images. Needs policy.project_language=false.
+algo: PerTaskEncoderGenER
+# replayed past samples per current-task sample in every batch, uniform over all past samples
+replay_ratio: 1.0
+# previous | initial, see per_task_encoder_er.yaml
+encoder_init: previous
+check_swap: false
+# generator settings as gen_replay.yaml
+seed_fraction: 0.01
+kmeans_n_init: 3
+gen_width: 1024
+gen_train_steps: 24000
+gen_train_timesteps: 100
+gen_sample_steps: 20
+gen_prediction_type: v_prediction
+gen_new_task_share: 0.5
+# unused (fields read by inherited code)
+latent_fraction: 1.0
+latent_replay: true
+buffer_fraction: 1.0
