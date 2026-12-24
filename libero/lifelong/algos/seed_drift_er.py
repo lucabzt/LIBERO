@@ -1079,6 +1079,8 @@ class SeedDriftER(ER):
             mem_all = torch.utils.data.ConcatDataset(
                 [Subset(ds, torch.nonzero(self._nonseed(e)).squeeze(1).cpu().tolist())
                  for ds, e in zip(self.datasets, self.store)])
+            if lc.get("oracle_member_grad", "none") == "near":
+                mem_all = Indexed(mem_all)
             self.mem_loader = iter(DataLoader(
                 mem_all, batch_size=max(1, round(self.cfg.lifelong.replay_ratio * bs)),
                 num_workers=self.cfg.train.num_workers, sampler=EndlessRandomSampler(len(mem_all), self.cfg.seed + 1000 + task)))
@@ -1154,6 +1156,8 @@ class SeedDriftER(ER):
         self._print_storage_fp16(n_seed, n_lat)
         if lc.drift_compensation == "patch_grad":
             patch_replay.setup(self)
+        if lc.drift_compensation == "oracle_grad" and lc.get("oracle_member_grad", "none") == "near":
+            patch_replay.setup_near(self)
         if lc.get("world_continuous"):
             world_replay.begin(self)
         n_save = self.cfg.lifelong.get("gen_save_samples", 0)
@@ -1369,15 +1373,25 @@ class SeedDriftER(ER):
             out.append(take)
         return torch.cat(out)
 
-    @torch.no_grad()
     def _oracle_latents(self):
         """
         drift_compensation=oracle_grad: a batch of random members' true current latents F_t(x) (their raw frames through
         the current encoder in train mode, without gradient, with their own proprio and task embedding) and their action
         chunks: a perfect generator, the upper bound of generated replay on the same buffer (members' raw frames needed).
+        lifelong.oracle_member_grad=near: the same latents, but the policy loss on them also trains the encoder, through the
+        image of the member's nearest raw seed of its task as if the member were that seed's latent + a fixed offset (the rule
+        of patch_member_grad=near, patch_replay.replay_with_grad; the nearest seeds are encoded in addition to the step's).
         """
-        b = self.policy._dp_batch(self.map_tensor_to_device(next(self.mem_loader)))
-        return self.policy.dp.obs_encoder(self.policy.dp.normalizer.normalize(b["obs"])), b["action"]
+        data = self.map_tensor_to_device(next(self.mem_loader))
+        index = data.pop("seed_index", None)  # position among the replayed members, only with oracle_member_grad=near
+        b, encode = self.policy._dp_batch(data), lambda obs: self.policy.dp.obs_encoder(self.policy.dp.normalizer.normalize(obs))
+        with torch.no_grad():
+            z = encode(b["obs"])
+        if index is None:
+            return z, b["action"]
+        R = self._image_dim()
+        seed = encode(self.policy._dp_batch(patch_replay.raw_seeds(self, self.near_seed[index]))["obs"])[:, :R]
+        return torch.cat([seed + (z[:, :R] - seed).detach(), z[:, R:]], dim=1), b["action"]
 
     def _step_offsets(self, mode, mem):
         """Offsets (F_j image space) added to the fresh seed latents for the cluster members mem."""

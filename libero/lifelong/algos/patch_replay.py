@@ -376,6 +376,19 @@ def near_grad(algo):
     return lc.member_encoder_grad and lc.get("patch_member_grad", "through") == "near"
 
 
+def raw_seeds(algo, index):
+    """The raw seeds at these positions of algo.seed_batches (all batches but the last have the first one's size)."""
+    def take(d, i):
+        return {k: take(v, i) if isinstance(v, dict) else v[i] for k, v in d.items() if torch.is_tensor(v) or isinstance(v, dict)}
+
+    def join(parts):  # er.merge_datas joins tensors on the CPU only
+        return {k: join([d[k] for d in parts]) if isinstance(v, dict) else torch.cat([d[k] for d in parts]) for k, v in parts[0].items()}
+    size = len(algo.seed_batches[0]["actions"])
+    batch = index // size
+    found = join([take(algo.seed_batches[b], index[batch == b] % size) for b in batch.unique().tolist()])
+    return take(found, torch.argsort(torch.argsort(batch, stable=True)))
+
+
 @torch.no_grad()
 def setup_near(algo):
     """patch_member_grad=near, start of a task: for every raw seed the members whose nearest seed of the task it is (latents of the
@@ -387,6 +400,7 @@ def setup_near(algo):
         base += len(seeds)
     near = torch.cat(near)
     assert len(near) == len(algo.lat_seed)
+    algo.near_seed = near
     algo.near_order = torch.argsort(near, stable=True)
     algo.near_count = torch.bincount(near, minlength=base)
     algo.near_start = torch.cumsum(algo.near_count, 0) - algo.near_count

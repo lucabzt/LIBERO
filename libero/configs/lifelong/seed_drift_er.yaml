@@ -252,3 +252,6 @@ patch_replay_residual: 0.0
 # seed's latent + a fixed offset, the rule of the old-space runs | near: that rule with the member's nearest raw seed of any demo
 # (the generator still starts from its own demo's seed; one stored index per member)
 patch_member_grad: through
+# drift_compensation=oracle_grad: none = the true latents carry no gradient into the encoder | near = the policy loss on them trains the encoder through
+# the member's nearest raw seed, the rule of patch_member_grad=near (does encoder training raise the ceiling of generated replay?)
+oracle_member_grad: none
