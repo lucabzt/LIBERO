@@ -1100,8 +1100,10 @@ class SeedDriftER(ER):
         self.seed_loader = iter(DataLoader(
             seed_ds, batch_size=max(1, round(self.cfg.lifelong.replay_ratio * bs)),
             num_workers=self.cfg.train.num_workers, sampler=EndlessRandomSampler(len(seed_all), self.cfg.seed + task)))
-        self.seed_batches = [self.map_tensor_to_device(d) for d in
-                             DataLoader(seed_all, batch_size=128, shuffle=False, num_workers=self.cfg.train.num_workers)]
+        # raw_grad never re-encodes the seeds; at 5% their cached copy would take 2 GB of GPU memory
+        self.seed_batches = [] if lc.drift_compensation == "raw_grad" and not self._offset_map_on() else [
+            self.map_tensor_to_device(d) for d in
+            DataLoader(seed_all, batch_size=128, shuffle=False, num_workers=self.cfg.train.num_workers)]
         if lc.drift_compensation == "oracle_grad":
             # the raw frames of all replayed members (covered non-seed samples), a diagnostic upper bound
             mem_all = torch.utils.data.ConcatDataset(
