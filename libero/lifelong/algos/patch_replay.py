@@ -135,6 +135,15 @@ def pool(maps, emb):
     return (maps.unflatten(1, (-1, emb.shape[0])) * emb).mean(2).flatten(1)
 
 
+def newest_step(algo, maps):
+    """lifelong.seed_one_image: map tokens with every observation step's replaced by the newest one's, as a raw seed of which only
+    that image is stored gives them: the generator starts from such maps for the current task's frames too."""
+    if not algo._one_image():
+        return maps
+    t = maps.unflatten(1, (len(algo.policy.dp.obs_encoder.rgb_keys), algo.policy.n_obs_steps, -1))
+    return t[:, :, -1:].expand_as(t).flatten(1, 3)
+
+
 def hop(model, maps, a, x, prop, steps):
     """One step from frame a to frame x (|x - a| <= HOP; index tensors into the prop / steps tables)."""
     actions, dt = path(steps, a, x)
@@ -525,7 +534,9 @@ def observe(algo, data):
     with capture(enc) as raw:
         cond = enc(p.dp.normalizer.normalize(batch["obs"]))
     maps_grad = tokens(enc, raw, len(cond)).float()
-    maps = maps_grad.detach()
+    maps = newest_step(algo, maps_grad.detach())
+    if seeds is not None and algo.seed_step_diff is not None:
+        cond = cond + F.pad(algo.seed_step_diff[seeds[0]].float(), (0, cond.shape[1] - r, n_cur, 0))
     emb = enc.spatial_embedding.detach()
     global_cond, actions = cond, batch["action"]
     if seeds is not None:
@@ -567,6 +578,8 @@ def update(algo, data, maps, n_cur, partner, seeds, emb):
     with torch.no_grad():
         u = p._dp_batch({"obs": obs, "task_emb": data["task_emb"], "actions": data["actions"]})["obs"]
         target = p.dp.obs_encoder(p.dp.normalizer.normalize(u))[:, :r].float()
+        if seeds is not None and algo.seed_step_diff is not None:
+            target[n_cur:] += algo.seed_step_diff[seeds[1]].float()
     a = partner["index"]
     b = a + partner["dt"]
     ok = b != a
@@ -691,7 +704,7 @@ def validate(algo, stage, label="final"):
         a = seeds[assign[x]]
         maps, cond, steps = encode(algo, ds, 0)
         a, x = a.to(dev), x.to(dev)
-        out = torch.cat([chain(algo.patch, maps[aa].float(), aa, xx, cond[:, r:r + p], steps)[0]
+        out = torch.cat([chain(algo.patch, newest_step(algo, maps[aa].float()), aa, xx, cond[:, r:r + p], steps)[0]
                          for aa, xx in zip(a.split(256), x.split(256))])
         y, seed = cond[x, :r], cond[a, :r]
         var = y.var(0, unbiased=False).mean()

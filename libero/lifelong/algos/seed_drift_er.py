@@ -310,6 +310,27 @@ class Indexed(torch.utils.data.Dataset):
         return data
 
 
+class OneImage(torch.utils.data.Dataset):
+    """lifelong.seed_one_image: raw seeds of which only the images of the newest observation step are stored; the earlier
+    steps show them again (their latents get the stored difference on top, SeedDriftER._seed_step_diffs)."""
+
+    def __init__(self, dataset, rgb_keys, n_obs):
+        self.dataset, self.rgb_keys, self.n_obs = dataset, rgb_keys, n_obs
+
+    def __len__(self):
+        return len(self.dataset)
+
+    def __getitem__(self, i):
+        data = dict(self.dataset[i])
+        data["obs"] = dict(data["obs"])
+        for k in self.rgb_keys:
+            v = data["obs"][k]
+            v = v.clone() if torch.is_tensor(v) else v.copy()
+            v[: self.n_obs - 1] = v[self.n_obs - 1]
+            data["obs"][k] = v
+        return data
+
+
 def step_actions(dataset):
     """Action of every sample's own time step (the first action of its chunk), (N, ac_dim), from the demos' arrays."""
     sd = dataset.sequence_dataset
@@ -797,6 +818,8 @@ class SeedDriftER(ER):
                 seeds, assign = seeds.to(X.device), assign.to(X.device)
             elif self.cfg.lifelong.seed_selection == "staggered_pairs":
                 seeds, assign = staggered_pair_seeds(demo, ts, k)
+                if self.cfg.lifelong.get("seed_fill", False):  # at most two per demo so far, the rest of the budget
+                    seeds, assign = fill_seeds(demo, seeds, k - len(seeds))
                 n_pairs = int((torch.bincount(demo[seeds]) > 1).sum())
                 print(f"[info] SeedDriftER: staggered_pairs seeds: {len(seeds)} seeds in {int(demo.max()) + 1} demos, "
                       f"{n_pairs} demos with a second seed")
@@ -1030,6 +1053,11 @@ class SeedDriftER(ER):
         seed_sets = [Subset(ds, e["seeds"].cpu().tolist()) for ds, e in zip(self.datasets, self.store)]
         seed_all = torch.utils.data.ConcatDataset(seed_sets)
         lc = self.cfg.lifelong
+        if self._one_image():
+            assert (lc.drift_compensation == "patch_grad" and not lc.patch_end_steps and lc.patch_self_replay != "start"
+                    and not lc.patch_current_generated and not lc.patch_replay_seed_diff), \
+                "[error] seed_one_image: only the patch generator without end-of-task fit, moving self-replay"
+            seed_all = OneImage(seed_all, self.policy.rgb_keys, self.policy.n_obs_steps)
         uses_paths = self._flow() and (lc.drift_compensation == "pred_grad" or lc.get("latent_pred_self_replay", False)
                                         or lc.get("latent_pred_seed_pairs", False))
         if uses_paths:
@@ -1120,6 +1148,7 @@ class SeedDriftER(ER):
         if lc.drift_compensation == "lerp_grad":
             self._setup_lerp()
         self.seed_task, self.seed_stale = torch.cat(self.seed_task), torch.cat(self.seed_stale)
+        self.seed_step_diff = self._seed_step_diffs(self.seed_stale) if self._one_image() else None
         self.seed_var = self.seed_stale.var(0).mean().clamp(min=1e-8)  # scale of the seed distillation loss
         self.lat_gen = torch.Generator(device=dev).manual_seed(self.cfg.seed + task)
         # non-seed members of every seed's cluster (seed_offset_grad draws one per replayed seed)
@@ -1264,6 +1293,10 @@ class SeedDriftER(ER):
         elif mode == "patch_grad":
             head = 2 * sum(v.numel() for v in self.patch.state_dict().values())
             total = n_seed * lat16 + n_lat * side16 + head
+            raw, _ = self._bytes_per_sample()  # with the raw seeds; 2 bytes per member: its nearest seed
+            self.replay_cost["patch_raw_seed_fp16_bytes"] = int(n_seed * raw + n_lat * (side16 + 2) + head)
+            print(f"[info] SeedDriftER storage with raw seeds: {n_seed} x {raw / 1e3:.1f} kB + {n_lat} x {side16 + 2} B + "
+                  f"generator {head / 1e6:.2f} MB = {self.replay_cost['patch_raw_seed_fp16_bytes'] / 1e6:.1f} MB")
         elif mode == "noise_grad":
             head, total = 0, n_seed * lat16 + n_lat * (side16 + 2)
         elif mode == "lerp_grad":
@@ -1277,13 +1310,23 @@ class SeedDriftER(ER):
         print(f"[info] SeedDriftER storage (fp16, seeds as latents, {mode}): {n_seed} seeds + {n_lat} replayed samples, "
               f"head {head / 1e6:.2f} MB, total {total / 1e6:.2f} MB")
 
+    def _one_image(self):
+        return bool(self.cfg.lifelong.get("seed_one_image", False))
+
+    def _seed_step_diffs(self, latents):
+        """lifelong.seed_one_image, stored per raw seed: its latents of the earlier observation steps minus those of the
+        newest one through its task's own encoder (0 for the newest; order as in the latent: camera, step, channels)."""
+        z = latents.float().unflatten(1, (len(self.policy.rgb_keys), self.policy.n_obs_steps, -1))
+        return (z - z[:, :, -1:]).flatten(1).half()
+
     def _bytes_per_sample(self):
         meta = self.cfg.shape_meta["all_shapes"]
         n_obs = self.cfg.policy.n_obs_steps
         action_bytes = 4 * self.cfg.policy.horizon * self.cfg.shape_meta["ac_dim"]
-        raw = action_bytes + n_obs * (
-            sum(int(np.prod(meta[k])) for k in self.cfg.data.obs.modality.rgb)
-            + 4 * sum(int(np.prod(meta[k])) for k in self.cfg.data.obs.modality.low_dim))
+        images = sum(int(np.prod(meta[k])) for k in self.cfg.data.obs.modality.rgb)
+        raw = action_bytes + n_obs * (images + 4 * sum(int(np.prod(meta[k])) for k in self.cfg.data.obs.modality.low_dim))
+        if self._one_image():  # one step's images and the fp16 latent differences of the others
+            raw += (n_obs - 1) * (2 * self._image_dim() // n_obs - images)
         dims = self.policy.latent_dims()
         lat = action_bytes + 4 * sum(d for k, d in dims.items() if k != "task_emb")
         return int(raw), int(lat)

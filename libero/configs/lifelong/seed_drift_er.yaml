@@ -31,7 +31,11 @@ seed_selection: kmeans
 # seed_selection=paired: seeds per covered demo (2: pairs half a demo apart; 3: triples a third apart in a third fewer
 # demos, the user's fewer-demos idea)
 seed_per_demo: 2
-seed_fill: false  # paired layout: fill the rest of the seed budget where an extra seed shortens a demo's longest gap most
+seed_fill: false  # paired / staggered_pairs layout: fill the rest of the seed budget where an extra seed shortens a demo's longest gap most
+# true: of every raw seed only the newest observation step's images are stored instead of both steps' (t-1 is almost a copy of t: latent
+# error 0.01 front, 0.05 wrist, experiments/2026-12-22_generator_postmortem, takeaway 68), plus the latent difference t-1 - t of its task's
+# encoder (2 kB); pays for twice the seed_fraction at the same storage. Patch generator only
+seed_one_image: false
 # | facility (greedy facility location on latent cost + seed_facility_cross for a seed of another demo + seed_facility_time
 # per 100 frames within the demo: with the default cross cost every demo gets a seed, placed where its own frames are
 # cheapest to reach; use with seed_assign=hybrid or demo)
