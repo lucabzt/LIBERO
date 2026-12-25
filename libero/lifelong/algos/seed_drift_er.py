@@ -115,7 +115,10 @@ def fill_seeds(demo, seeds, n_extra):
     """
     lifelong.seed_fill: keeps the given seeds and adds up to n_extra more where they help most. Each extra seed goes to
     the demo, and the frame in it, that lowers the demo's largest distance from a frame to its nearest seed the most,
-    one at a time. Every sample of a demo with seeds is assigned to its nearest seed, the others get -1.
+    one at a time. Where no single seed can lower it any more (a demo's longest gap occurs twice), the demo with the
+    largest distance gets a seed in one of its longest gaps, so that the budget is always used (until 2026-12-25 the
+    filling stopped there: 2.5-3.4% instead of 5% on Goal; at 1% only task 8 of Long, 0.83%). Every sample of a demo
+    with seeds is assigned to its nearest seed, the others get -1.
     """
     n_demo = int(demo.max()) + 1
     lens = torch.bincount(demo, minlength=n_demo)
@@ -129,12 +132,29 @@ def fill_seeds(demo, seeds, n_extra):
         candidate = int(worst.argmin())
         return int(current.max()) - int(worst[candidate]), candidate
 
+    def split_longest_gap(frames, n):
+        """the frame that shortens one of the longest gaps and lowers the mean distance most"""
+        t = torch.arange(n)
+        current = (t[:, None] - torch.tensor(frames)[None]).abs().min(1).values
+        far = int(current.argmax())
+        near = (t - far).abs() < current.max()
+        mean = torch.minimum(current[:, None], (t[:, None] - t[None]).abs()).float().mean(0)
+        return int(torch.where(near, mean, torch.inf).argmin())
+
+    def largest_distance(k):
+        t = torch.arange(int(lens[k]))
+        return int((t[:, None] - torch.tensor(per_demo[k])[None]).abs().min(1).values.max())
+
     gains = {k: best_addition(f, int(lens[k])) for k, f in per_demo.items()}
     for _ in range(n_extra):
         k = max(gains, key=lambda d: gains[d][0])
+        new = gains[k][1]
         if gains[k][0] <= 0:
-            break
-        per_demo[k].append(gains[k][1])
+            k = max(per_demo, key=largest_distance)
+            if largest_distance(k) == 0:
+                break
+            new = split_longest_gap(per_demo[k], int(lens[k]))
+        per_demo[k].append(new)
         gains[k] = best_addition(per_demo[k], int(lens[k]))
     out, assign = [], torch.full_like(demo, -1)
     for k, frames in sorted(per_demo.items()):
