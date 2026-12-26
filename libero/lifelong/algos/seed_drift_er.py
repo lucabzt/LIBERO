@@ -648,6 +648,32 @@ def lerp(z1, z2, e1, e2, x):
     return z1 + ((x - e1).float() / (e2 - e1).float())[:, None] * (z2 - z1)
 
 
+class SeedCache:
+    """
+    Batches of the raw seeds on the GPU with their images as bytes, decoded when a batch is read: a quarter of the float
+    images' size (0.2 instead of 0.8 MB per seed; 5% of nine Long tasks: 1.1 instead of 4.3 GB). The images are k / 255
+    exactly, every batch is checked for that.
+    """
+    def __init__(self, batches, rgb_keys):
+        self.rgb_keys, self.packed = list(rgb_keys), []
+        for d in batches:
+            obs = {k: (v * 255).round().to(torch.uint8) if k in self.rgb_keys else v for k, v in d["obs"].items()}
+            self.packed.append({**d, "obs": obs})
+            decoded = self.unpack(self.packed[-1])["obs"]
+            assert all(torch.equal(decoded[k], d["obs"][k]) for k in self.rgb_keys), "[error] seed images are not k / 255"
+
+    def unpack(self, d):
+        # a tensor on the images' device as divisor: by a Python number CUDA multiplies with 1 / 255, off in the last bit
+        return {**d, "obs": {k: v.float() / torch.tensor(255.0, device=v.device) if k in self.rgb_keys else v
+                             for k, v in d["obs"].items()}}
+
+    def __len__(self):
+        return len(self.packed)
+
+    def __getitem__(self, i):
+        return self.unpack(self.packed[i])
+
+
 class SeedDriftER(ER):
     """
     Latent replay with seeded drift compensation (no pretraining, the obs encoder keeps training).
@@ -1120,10 +1146,10 @@ class SeedDriftER(ER):
         self.seed_loader = iter(DataLoader(
             seed_ds, batch_size=max(1, round(self.cfg.lifelong.replay_ratio * bs)),
             num_workers=self.cfg.train.num_workers, sampler=EndlessRandomSampler(len(seed_all), self.cfg.seed + task)))
-        # raw_grad never re-encodes the seeds; at 5% their cached copy would take 2 GB of GPU memory
-        self.seed_batches = [] if lc.drift_compensation == "raw_grad" and not self._offset_map_on() else [
-            self.map_tensor_to_device(d) for d in
-            DataLoader(seed_all, batch_size=128, shuffle=False, num_workers=self.cfg.train.num_workers)]
+        # raw_grad never re-encodes the seeds
+        self.seed_batches = [] if lc.drift_compensation == "raw_grad" and not self._offset_map_on() else SeedCache(
+            (self.map_tensor_to_device(d) for d in
+             DataLoader(seed_all, batch_size=128, shuffle=False, num_workers=self.cfg.train.num_workers)), self.policy.rgb_keys)
         if lc.drift_compensation == "oracle_grad":
             # the raw frames of all replayed members (covered non-seed samples), a diagnostic upper bound
             mem_all = torch.utils.data.ConcatDataset(

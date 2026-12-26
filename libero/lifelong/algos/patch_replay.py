@@ -392,10 +392,11 @@ def raw_seeds(algo, index):
 
     def join(parts):  # er.merge_datas joins tensors on the CPU only
         return {k: join([d[k] for d in parts]) if isinstance(v, dict) else torch.cat([d[k] for d in parts]) for k, v in parts[0].items()}
-    size = len(algo.seed_batches[0]["actions"])
+    packed = algo.seed_batches.packed
+    size = len(packed[0]["actions"])
     batch = index // size
-    found = join([take(algo.seed_batches[b], index[batch == b] % size) for b in batch.unique().tolist()])
-    return take(found, torch.argsort(torch.argsort(batch, stable=True)))
+    found = join([take(packed[b], index[batch == b] % size) for b in batch.unique().tolist()])
+    return algo.seed_batches.unpack(take(found, torch.argsort(torch.argsort(batch, stable=True))))
 
 
 @torch.no_grad()
