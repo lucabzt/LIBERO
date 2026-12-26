@@ -6,6 +6,7 @@ import sys
 import json
 import multiprocessing
 import pprint
+import threading
 import time
 from pathlib import Path
 
@@ -66,6 +67,22 @@ def save_report(experiment_dir, generic=True):
                 print(f"[info] wrote {report}")
         except Exception as e:
             print(f"[warning] could not write the AnchorER report: {e!r}")
+
+
+def dump_stacks_every(seconds, file=sys.stderr):
+    """
+    Stack traces of all threads every <seconds>, from a Python thread: it holds the interpreter lock while it reads the
+    stacks. faulthandler.dump_traceback_later reads them while the main thread runs on, which can crash the process
+    (ss10s_patch_gate_tf_mapped_near_rr2, MemoryError and segfault in the last task of its final evaluation, 2026-12-26).
+    A line starts with "Timeout (" as before: experiments/queue.sh counts these to find hung evaluations.
+    """
+    def loop():
+        while True:
+            time.sleep(seconds)
+            print(f"Timeout ({seconds / 60:.0f} min)!", file=file, flush=True)
+            faulthandler.dump_traceback(file=file, all_threads=True)
+
+    threading.Thread(target=loop, daemon=True, name="stack-dumps").start()
 
 
 @hydra.main(config_path="../configs", config_name="config", version_base=None)
@@ -433,7 +450,7 @@ def main(hydra_cfg):
             torch.cuda.empty_cache()
             # LIBERO_HANG_DUMP_MIN=<min>: stack traces of all threads every <min> minutes (diagnosing hung evaluations)
             if os.environ.get("LIBERO_HANG_DUMP_MIN"):
-                faulthandler.dump_traceback_later(60 * float(os.environ["LIBERO_HANG_DUMP_MIN"]), repeat=True)
+                dump_stacks_every(60 * float(os.environ["LIBERO_HANG_DUMP_MIN"]))
             t0 = time.time()
             L = evaluate_loss(cfg, algo, benchmark, datasets[: i + 1])
             S = evaluate_success(
